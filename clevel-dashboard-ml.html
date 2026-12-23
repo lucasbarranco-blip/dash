@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Dashboard C-Level — Ganga Home v10</title>
 <link href="https://fonts.googleapis.com/css2?family=DM+Sans:opsz,wght@9..40,300;9..40,400;9..40,500;9..40,600;9..40,700;9..40,800&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet">
+<script src="https://accounts.google.com/gsi/client" async></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/chartjs-plugin-datalabels/2.2.0/chartjs-plugin-datalabels.min.js"></script>
 <script>try{if(window.Chart&&window.ChartDataLabels)Chart.unregister(ChartDataLabels);}catch(e){}</script>
@@ -313,49 +314,112 @@ var PAGES = {
   reputacion: { title:'Reputación',              sub:'Estado de la cuenta en Mercado Libre',          tabs:['Estado de cuenta','Canceladas & Devueltas'] },
 };
 
-// ── SUPABASE HELPERS ──────────────────────────────────────
-var SB_HDR = function() {
-  return { 'apikey': SB_KEY, 'Authorization': 'Bearer ' + SB_KEY, 'Prefer': 'count=exact' };
-};
-
-// Trae TODAS las filas sin límite, paginando de a 1000
-async function sbAll(path, qs) {
-  var rows = [], offset = 0, pageSize = 1000, total = Infinity;
-  while (offset < total) {
-    var url = SB_URL + path + '?' + (qs||'') + (qs?'&':'') + 'offset=' + offset + '&limit=' + pageSize;
-    var r = await fetch(url, { headers: SB_HDR() });
-    if (!r.ok) throw new Error('Supabase ' + path + ' → ' + r.status);
-    var cr = r.headers.get('Content-Range'); // e.g. "0-999/16093"
-    if (cr) total = parseInt(cr.split('/')[1]) || 0;
-    var batch = await r.json();
-    if (!batch.length) break;
-    rows = rows.concat(batch);
-    offset += pageSize;
-    if (batch.length < pageSize) break; // última página
+// ══════════════════════════════════════════════════════════
+//  DATOS EN VIVO DESDE BIGQUERY (login de Google) — reemplaza a Supabase
+//  Mantiene las firmas sbAll / sbOne / sbRPC; cada endpoint se traduce a SQL.
+// ══════════════════════════════════════════════════════════
+var BQ_CLIENT_ID = '427467710870-he52i1ttkoe4bj39a0hmle8h854rljpq.apps.googleusercontent.com';
+var BQ_PROJECT = 'mercado-libre-ganga';
+var DS = 'mercado-libre-ganga.ganga_home';
+var _bqTok = null, _bqExp = 0;
+function _gisReady(){ return !!(window.google && google.accounts && google.accounts.oauth2); }
+function bqToken(){
+  return new Promise(function(res, rej){
+    if (_bqTok && Date.now() < _bqExp - 60000) return res(_bqTok);
+    if (!_gisReady()) return rej(new Error('No cargó Google Identity (revisá la conexión).'));
+    try {
+      var tc = google.accounts.oauth2.initTokenClient({
+        client_id: BQ_CLIENT_ID,
+        scope: 'https://www.googleapis.com/auth/bigquery',
+        callback: function(r){ if (r && r.access_token){ _bqTok = r.access_token; _bqExp = Date.now() + ((r.expires_in||3600)*1000); res(_bqTok); } else rej(new Error('No se obtuvo el token.')); },
+        error_callback: function(e){ rej(new Error((e && (e.type||e.message)) || 'Login cancelado')); }
+      });
+      tc.requestAccessToken({ prompt: '' });
+    } catch(e){ rej(e); }
+  });
+}
+async function bqRun(sql, params){
+  var tok = await bqToken();
+  var body = { query: sql, useLegacySql: false, timeoutMs: 60000 };
+  if (params){ body.parameterMode = 'NAMED'; body.queryParameters = Object.keys(params).map(function(k){ return { name:k, parameterType:{type:'STRING'}, parameterValue:{value:String(params[k])} }; }); }
+  var r = await fetch('https://bigquery.googleapis.com/bigquery/v2/projects/'+BQ_PROJECT+'/queries', { method:'POST', headers:{ Authorization:'Bearer '+tok, 'Content-Type':'application/json' }, body: JSON.stringify(body) });
+  var j = await r.json();
+  if (!r.ok) throw new Error((j.error && j.error.message) || ('BigQuery '+r.status));
+  var fields = (j.schema && j.schema.fields) || [], rows = j.rows || [];
+  var jobId = j.jobReference && j.jobReference.jobId, loc = (j.jobReference && j.jobReference.location) || '', pageTok = j.pageToken, guard = 0;
+  while (jobId && (!j.jobComplete || pageTok) && guard++ < 400){
+    var u = 'https://bigquery.googleapis.com/bigquery/v2/projects/'+BQ_PROJECT+'/queries/'+jobId+'?timeoutMs=60000'+(loc?'&location='+loc:'')+(pageTok?'&pageToken='+encodeURIComponent(pageTok):'');
+    r = await fetch(u, { headers:{ Authorization:'Bearer '+tok } }); j = await r.json();
+    if (!r.ok) throw new Error((j.error && j.error.message) || ('BigQuery '+r.status));
+    if (j.schema && j.schema.fields && !fields.length) fields = j.schema.fields;
+    if (j.rows) rows = rows.concat(j.rows);
+    pageTok = j.pageToken; if (j.jobComplete && !pageTok) break;
   }
-  return rows;
+  var names = fields.map(function(f){ return f.name; });
+  return rows.map(function(row){ var o = {}; (row.f||[]).forEach(function(c,i){ o[names[i]] = c.v; }); return o; });
+}
+function _bounds(qs){ qs = qs || ''; var g = /fecha=gte\.([0-9-]+)/.exec(qs), l = /fecha=lte\.([0-9-]+)/.exec(qs); return { desde: (g?g[1]:'2000-01-01'), hasta: (l?l[1]:'2999-12-31') }; }
+
+// Trae TODAS las filas del endpoint, desde BigQuery
+async function sbAll(path, qs) {
+  var b = _bounds(qs);
+  if (path === '/ventas') {
+    var sql =
+      "WITH op AS (SELECT orden_id, MAX(costo_envio) ce FROM `"+DS+".orden_pagos` GROUP BY orden_id),"+
+      " oi AS (SELECT orden_id,item_id,titulo,cantidad,precio_unitario,comision,ROW_NUMBER() OVER(PARTITION BY orden_id ORDER BY linea) rn FROM `"+DS+".orden_items`)"+
+      " SELECT CAST(o.id AS STRING) AS id, CAST(oi.item_id AS STRING) AS producto_id, oi.titulo AS producto_titulo,"+
+      " oi.cantidad AS cantidad, oi.precio_unitario*oi.cantidad AS total, o.estado AS estado,"+
+      " EXTRACT(HOUR FROM DATETIME(o.fecha_creacion,'America/Argentina/Buenos_Aires')) AS hora,"+
+      " CAST(o.fecha AS STRING) AS fecha, IF(oi.rn=1, COALESCE(op.ce,0), 0) AS costo_envio,"+
+      " oi.comision AS comision_ml, CAST(o.comprador_id AS STRING) AS buyer_id,"+
+      " o.cancelacion_motivo AS motivo_cancelacion, o.cancelacion_grupo AS tipo_cancelacion, o.provincia AS provincia"+
+      " FROM `"+DS+".ordenes` o JOIN oi ON oi.orden_id=o.id LEFT JOIN op ON op.orden_id=o.id"+
+      " WHERE o.fecha BETWEEN DATE(@desde) AND DATE(@hasta)";
+    return bqRun(sql, { desde:b.desde, hasta:b.hasta });
+  }
+  if (path === '/productos') {
+    var sqlp =
+      "SELECT CAST(p.id AS STRING) AS id, p.titulo AS titulo, p.precio AS precio, p.precio_base AS precio_original,"+
+      " p.stock_disponible AS stock, p.vendidos AS vendidos, p.estado AS estado, CAST(p.categoria_id AS STRING) AS categoria_id,"+
+      " p.permalink AS permalink, COALESCE(v.v,0) AS visitas_30d"+
+      " FROM `"+DS+".publicaciones` p"+
+      " LEFT JOIN (SELECT CAST(item_id AS STRING) k, SUM(visitas) v FROM `"+DS+".visitas_diarias` WHERE fecha>=DATE_SUB(CURRENT_DATE(),INTERVAL 30 DAY) GROUP BY 1) v ON v.k=CAST(p.id AS STRING)";
+    return bqRun(sqlp, null);
+  }
+  if (path === '/visitas') {
+    return bqRun("SELECT CAST(item_id AS STRING) AS item_id, SUM(visitas) AS visitas_total FROM `"+DS+".visitas_diarias` WHERE fecha BETWEEN DATE(@desde) AND DATE(@hasta) GROUP BY 1", { desde:b.desde, hasta:b.hasta });
+  }
+  if (path === '/facturacion_periodos') {
+    return bqRun("SELECT periodo AS period_key, SUM(total) AS total_facturado, SUM(total) AS cargos_total, SUM(impuestos) AS percepciones_total FROM `"+DS+".facturacion_periodos` GROUP BY periodo ORDER BY periodo DESC", null);
+  }
+  // Endpoints sin equivalente directo (ej. /envios): lanzar para que corra el fallback al Worker
+  throw new Error('sin fuente BigQuery para ' + path);
 }
 
 async function sbOne(path, qs) {
-  var r = await fetch(SB_URL + path + '?' + (qs||''), { headers: { 'apikey': SB_KEY, 'Authorization': 'Bearer ' + SB_KEY } });
-  if (!r.ok) throw new Error('Supabase ' + path + ' → ' + r.status);
-  return r.json();
+  if (path === '/reputacion_historica') {
+    return bqRun("SELECT * FROM `"+DS+".reputacion_snapshot` ORDER BY fecha DESC LIMIT 1", null);
+  }
+  throw new Error('sin fuente BigQuery para ' + path);
 }
 
-// Llama una función RPC de Postgres (ej: cmv_periodo)
+// RPC → SQL equivalente
 async function sbRPC(fn, body) {
-  var r = await fetch(SB_URL + '/rpc/' + fn, {
-    method: 'POST',
-    headers: { 'apikey': SB_KEY, 'Authorization': 'Bearer ' + SB_KEY, 'Content-Type': 'application/json' },
-    body: JSON.stringify(body || {})
-  });
-  if (!r.ok) throw new Error('Supabase RPC ' + fn + ' → ' + r.status);
-  return r.json();
+  if (fn === 'cmv_periodo') {
+    var sql =
+      "SELECT SUM(oi.cantidad*COALESCE(op.costo,0)) AS cmv, SUM(oi.cantidad) AS unidades_total,"+
+      " SUM(IF(op.costo>0, oi.cantidad, 0)) AS unidades_con_costo"+
+      " FROM `"+DS+".orden_items` oi JOIN `"+DS+".ordenes` o ON o.id=oi.orden_id"+
+      " LEFT JOIN (SELECT UPPER(TRIM(sku)) k, MAX(costo) costo FROM `"+DS+".odoo_productos` GROUP BY 1) op ON op.k=UPPER(TRIM(oi.seller_sku))"+
+      " WHERE o.fecha BETWEEN DATE(@desde) AND DATE(@hasta) AND o.estado!='cancelled'";
+    return bqRun(sql, { desde:(body&&body.desde)||'2000-01-01', hasta:(body&&body.hasta)||'2999-12-31' });
+  }
+  throw new Error('sin RPC BigQuery para ' + fn);
 }
 
 // CARGA PRINCIPAL — lee todo de Supabase
 async function loadData() {
-  setConn('loading','Cargando desde Supabase...');
+  setConn('loading','Cargando desde BigQuery...');
   provinciaData = null; // el período cambió, hay que recalcular Ventas por Provincia
   var desde = document.getElementById('f-desde').value;
   var hasta  = document.getElementById('f-hasta').value;
@@ -627,7 +691,10 @@ function setConn(s,t) {
   document.getElementById('conn-txt').textContent=t;
 }
 function showErr(msg) {
-  document.getElementById('page').innerHTML='<div style="padding:20px;max-width:480px;margin:0 auto"><div class="warn-banner">⚠️ <div><strong>'+msg+'</strong><br><br><button onclick="loadData()" class="tbtn primary">↻ Reintentar</button></div></div></div>';
+  var auth = /token|google|popup|identity|login|cancel/i.test(msg||'');
+  var titulo = auth ? 'Conectá tu cuenta de Google para ver los datos en vivo' : (msg||'Error');
+  var detalle = auth ? '<br><span style="font-weight:400">Iniciá sesión con <b>lucas.barranco@gangahome.com.ar</b> (tiene acceso a BigQuery).</span>' : '';
+  document.getElementById('page').innerHTML='<div style="padding:20px;max-width:480px;margin:0 auto"><div class="warn-banner">⚠️ <div><strong>'+titulo+'</strong>'+detalle+'<br><br><button onclick="loadData()" class="tbtn primary">'+(auth?'Conectar con Google':'↻ Reintentar')+'</button></div></div></div>';
 }
 
 // CATEGORÍAS
