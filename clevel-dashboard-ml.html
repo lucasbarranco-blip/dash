@@ -555,6 +555,17 @@ async function loadData() {
       }
     } catch(e) {}
 
+    // Frescura real de los datos (última sincronización del warehouse)
+    var _syncISO = new Date().toISOString(), _syncLabel = '';
+    try {
+      var _sr = await bqRun("SELECT CAST(MAX(_sync_ts) AS STRING) s FROM `"+DS+".ordenes`", null);
+      if (_sr && _sr[0] && _sr[0].s) {
+        var _iso = _sr[0].s.replace(' ','T').replace(/\.\d+/,'').replace(/\+00(:00)?$/,'Z');
+        var _d = new Date(_iso);
+        if (!isNaN(_d)) { _syncISO = _d.toISOString(); _syncLabel = _d.toLocaleString('es-AR',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}); }
+      }
+    } catch(e) {}
+
         // ── BUILD D ────────────────────────────────────────────
     D = {
       metricas: {
@@ -604,13 +615,13 @@ async function loadData() {
       }),
       ventasPorDia: ventasPorDia,
       periodo:  { desde: pDesde, hasta: pHasta, dias: pDias },
-      muestreo: 'Datos exactos de Supabase · ' + ventas.length.toLocaleString('es-AR') + ' registros',
+      muestreo: 'Datos en vivo de BigQuery · ' + ventas.length.toLocaleString('es-AR') + ' registros' + (_syncLabel ? ' · última sync ' + _syncLabel : ''),
       tasaRecompra:tasaRecompra,totalBuyers:totalBuyers,repurchaseBuyers:repurchaseBuyers,ventasPorHora:ventasPorHora,facturacionPorHora:facturacionPorHora,unidadesPorHora:unidadesPorHora,ventasPorSemana:ventasPorSemana,facturacionPorSemana:facturacionPorSemana,unidadesPorSemana:unidadesPorSemana,canceladasDetalle:canceladasDetalle,
-      syncedAt: new Date().toISOString()
+      syncedAt: _syncISO
     };
 
     processData();
-    setConn('ok','Supabase · ' + totalOrds.toLocaleString('es-AR') + ' ventas');
+    setConn('ok','BigQuery · ' + totalOrds.toLocaleString('es-AR') + ' ventas');
     updateSfoot();
     loadEnvios();
 
@@ -870,7 +881,7 @@ function rResumen() {
     conv = '—';
   }
   var convSub = m.visitas > 0
-    ? { t: fmt(m.visitas) + ' visitas · Supabase', c: 'up' }
+    ? { t: fmt(m.visitas) + ' visitas', c: 'up' }
     : { t: 'visitas → ventas', c: 'ne' };
 
   var html=
