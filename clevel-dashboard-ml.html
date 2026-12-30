@@ -790,7 +790,19 @@ async function loadSecondary(nav) {
       try { var r=await fetch(WORKER+'/marketing'); base=await r.json(); } catch(e) { base={}; }
       try { base.bq=await loadAdsBQ(); } catch(e) { base.bqError=(e&&e.message)||String(e); }
       marketingData=base; },
-    costos:      async () => { var r=await fetch(WORKER+'/costos');    costosData=await r.json();
+    costos:      async () => {
+      var desde=document.getElementById('f-desde').value||'2000-01-01';
+      var hasta=document.getElementById('f-hasta').value||'2999-12-31';
+      costosData={ads:0,adsIngresos:0};
+      try {
+        var ra=await bqRun("SELECT ROUND(SUM(inversion)) inv, ROUND(SUM(ingresos)) ing FROM `"+DS+
+          ".v_kpi_ads` WHERE fecha BETWEEN DATE(@desde) AND DATE(@hasta)", {desde:desde,hasta:hasta});
+        if(ra&&ra[0]){ costosData.ads=parseFloat(ra[0].inv)||0; costosData.adsIngresos=parseFloat(ra[0].ing)||0; }
+      } catch(e) { costosData.adsError=(e&&e.message)||String(e); }
+      try {
+        var ro=await bqRun("SELECT CAST(DATE(MAX(_sync_ts)) AS STRING) ult FROM `"+DS+".odoo_productos`", null);
+        costosData.odooSync=(ro&&ro[0]&&ro[0].ult)||'';
+      } catch(e) {}
       try { facturacionPeriodosData = await sbAll('/facturacion_periodos', 'select=period_key,cargos_total,percepciones_total,total_facturado'); } catch(e) { facturacionPeriodosData = []; } },
     mercado:     async () => { mercadoData = await loadMercadoBQ(); },
     facturacion: async () => { facturacionData = await loadFacturacionBQ(); },
@@ -2139,62 +2151,147 @@ function _monthRangeKey(desde, hasta) {
   return desde.slice(0,7)+'-01';
 }
 
+// ── Gastos fijos: los carga el usuario, quedan en el navegador ──
+var GF_DEFAULT=[
+  {n:'Alquiler y expensas',v:0},{n:'Sueldos y cargas',v:0},{n:'Contador y honorarios',v:0},
+  {n:'Servicios, internet y software',v:0},{n:'Depósito y logística propia',v:0},{n:'Otros gastos fijos',v:0}
+];
+function _gf(){
+  try { var a=JSON.parse(localStorage.getItem('gastos_fijos')||'null'); if(Array.isArray(a)) return a; } catch(e){}
+  return GF_DEFAULT.slice();
+}
+function _gfGuardar(a){ try { localStorage.setItem('gastos_fijos', JSON.stringify(a)); } catch(e){} }
+function gfMonto(i,val){
+  var a=_gf(); if(!a[i]) return;
+  a[i].v=parseFloat(String(val).replace(/\./g,'').replace(',','.'))||0; _gfGuardar(a); rCostos();
+}
+function gfNombre(i,val){ var a=_gf(); if(!a[i]) return; a[i].n=String(val||'').slice(0,40); _gfGuardar(a); rCostos(); }
+function gfAgregar(){ var a=_gf(); a.push({n:'Nuevo gasto',v:0}); _gfGuardar(a); rCostos(); }
+function gfBorrar(i){ var a=_gf(); a.splice(i,1); _gfGuardar(a); rCostos(); }
+
 function rCostos() {
   if(!costosData){document.getElementById('page').innerHTML='<div class="loading-page"><div class="spinner"></div></div>';return;}
   var m=D.metricas;
-  var facturacion=m.facturacion||0;
-  var cargosVenta=Math.round(m.comisionReal||0);  // real: SUM(comision_ml) de cada orden
-  var costoEnvio=Math.round(m.envioReal||0);       // real: SUM(costo_envio) de cada orden
+  var dias=(D.periodo&&D.periodo.dias)||30;
+  var ventas=m.facturacion||0;
+  var comision=Math.round(m.comisionReal||0);
+  var envio=Math.round(m.envioReal||0);
+  var cmv=Math.round(m.cmvReal||0);
+  var ads=Math.round(costosData.ads||0);
+  var cmvCob=(m.cmvUdsTotal>0)?(m.cmvUdsConCosto/m.cmvUdsTotal*100):0;
 
-  // Percepciones: real si el período elegido es un mes cerrado con dato de Facturación ML;
-  // si no, tasa efectiva real de tu DDJJ IIBB (blended nacional) como respaldo.
+  // Percepciones: reales si el período es un mes cerrado con dato de ML; si no, estimadas.
   var desde=document.getElementById('f-desde').value, hasta=document.getElementById('f-hasta').value;
   var periodKey=_monthRangeKey(desde,hasta);
   var periodoReal=periodKey ? (facturacionPeriodosData||[]).find(function(p){return p.period_key===periodKey;}) : null;
-  var percepciones, percepcionesLabel, esReal;
-  if(periodoReal){
-    percepciones=Math.round(periodoReal.percepciones_total||0);
-    percepcionesLabel='Percepciones reales · Facturación ML '+periodKey.slice(0,7);
-    esReal=true;
-  } else {
-    percepciones=Math.round(m.iibbReal||0);
-    percepcionesLabel='IIBB estimado · tasa real DDJJ 2024 (elegí un mes cerrado completo para el dato 100% real)';
-    esReal=false;
-  }
+  var iibb, esReal;
+  if(periodoReal){ iibb=Math.round(periodoReal.percepciones_total||0); esReal=true; }
+  else { iibb=Math.round(m.iibbReal||0); esReal=false; }
 
-  // CMV real del período (costo mercadería vendida, sin IVA) — real donde hay costo por SKU.
-  var cmv=Math.round(m.cmvReal||0);
-  var cmvCob=(m.cmvUdsTotal>0)?(m.cmvUdsConCosto/m.cmvUdsTotal*100):0;
-  var cmvTieneDato=cmv>0;
+  // Gastos fijos: se cargan mensuales y se prorratean por los días del período.
+  var gf=_gf();
+  var fijosMes=gf.reduce(function(s,g){ return s+(parseFloat(g.v)||0); },0);
+  var fijos=Math.round(fijosMes*dias/30);
 
-  var totalCostos=cargosVenta+costoEnvio+percepciones+cmv;
-  var neto=facturacion-totalCostos;
-  var margen=facturacion>0?(neto/facturacion*100):0;
+  // Cascada del P&L
+  var ingresoNeto = ventas - comision - envio;
+  var margenBruto = ingresoNeto - cmv;
+  var contribucion = margenBruto - ads;
+  var antesFijos = contribucion - iibb;
+  var resultado = antesFijos - fijos;
+  var pc=function(x){ return ventas>0 ? (x/ventas*100) : 0; };
+  var pctTxt=function(x){ return pc(x).toFixed(1).replace('.',',')+'%'; };
+
+  var fila=function(lbl,val,tipo,nota){
+    var esResta=tipo==='resta', esSub=tipo==='sub', esTotal=tipo==='total';
+    var color=esResta?'var(--r)':esTotal?(val>0?'var(--g)':'var(--r)'):'var(--txt)';
+    var peso=(esSub||esTotal)?'700':'500';
+    var borde=esSub?'border-top:1px solid var(--border);':esTotal?'border-top:2px solid var(--txt);':'';
+    var fondo=esTotal?'background:var(--bg2,#f6f7f9);':'';
+    return '<tr style="'+borde+fondo+'">'+
+      '<td class="td-l" style="white-space:normal;line-height:1.35;font-weight:'+peso+';'+(esResta?'padding-left:18px':'')+'">'+
+        (esResta?'<span style="color:var(--txt3)">− </span>':'')+lbl+
+        (nota?'<div style="font-size:9.5px;color:var(--txt3);font-weight:400">'+nota+'</div>':'')+'</td>'+
+      '<td style="text-align:right;font-weight:'+peso+';color:'+color+';white-space:nowrap">'+fmtP(val)+'</td>'+
+      '<td style="text-align:right;color:var(--txt3);font-size:11px;white-space:nowrap">'+pctTxt(val)+'</td></tr>';
+  };
+
+  var gfRows=gf.map(function(g,i){
+    return '<tr><td class="td-l">'+
+      '<input value="'+String(g.n||'').replace(/"/g,'&quot;')+'" onchange="gfNombre('+i+',this.value)" '+
+      'style="width:200px;padding:4px 7px;border:1px solid var(--border);border-radius:5px;font-size:11.5px"></td>'+
+      '<td style="text-align:right"><input type="number" min="0" step="1000" value="'+(g.v||'')+'" placeholder="0" '+
+      'onchange="gfMonto('+i+',this.value)" style="width:130px;padding:3px 6px;border:1px solid var(--border);border-radius:5px;font-size:11px;text-align:right"></td>'+
+      '<td style="text-align:right"><button class="tbtn" onclick="gfBorrar('+i+')" title="Quitar" style="padding:2px 7px">✕</button></td></tr>';
+  }).join('');
 
   document.getElementById('page').innerHTML=
     '<div class="kg">'+
-    kc('Ventas brutas',fmtM(facturacion),null,'yt')+
-    kc('Total costos reales',fmtM(totalCostos),{t:(facturacion>0?(totalCostos/facturacion*100).toFixed(1):'0')+'% de las ventas',c:'ne'},'rt')+
-    kc('Neto real (parcial)',fmtM(neto),{t:'antes de gastos fijos y publicidad',c:neto>0?'up':'dn'},neto>0?'gt':'rt')+
-    kc('Margen real (parcial)',margen.toFixed(1)+'%',{t:'sobre ventas brutas',c:margen>20?'up':margen>10?'ne':'dn'},margen>20?'gt':margen>10?'':'rt')+
+      kc('Ventas brutas', fmtP(ventas), {t:dias+' días', c:'ne'}, 'yt')+
+      kc('Margen bruto', fmtP(margenBruto), {t:pctTxt(margenBruto)+' sobre ventas', c:margenBruto>0?'up':'dn'}, margenBruto>0?'gt':'rt')+
+      kc('Resultado final', fmtP(resultado), {t:fijosMes?'después de todo':'cargá los gastos fijos', c:resultado>0?'up':'dn'}, resultado>0?'gt':'rt')+
+      kc('Margen neto', pctTxt(resultado), {t:'sobre ventas brutas', c:pc(resultado)>10?'up':pc(resultado)>0?'ne':'dn'}, pc(resultado)>10?'gt':pc(resultado)>0?'yt':'rt')+
     '</div>'+
-    '<div class="info-banner">'+(esReal?'✓ ':'📊 ')+'<strong>Comisión, envío y CMV: reales</strong>, sumados orden por orden. <strong>'+percepcionesLabel+'</strong>. '+
-      (cmvTieneDato?'El <strong>CMV cubre el '+cmvCob.toFixed(0)+'% de las unidades</strong> (las que tienen costo cargado por SKU); el resto todavía no.':'Sin CMV: falta cargar el SKU de estos productos.')+
-      ' No incluye <strong>gastos fijos ni publicidad</strong> — preferimos no mostrarlos antes que inventarlos.</div>'+
-    panel('Distribución de costos','Datos reales del período',
+
+    '<div class="panel-grid">'+
+      panel('Estado de resultados', (D.periodo?D.periodo.desde+' → '+D.periodo.hasta:'')+' · '+dias+' días',
+        '<div class="tw"><table class="tbl" style="font-size:12px"><thead><tr>'+
+        '<th class="th-l" style="min-width:250px">Concepto</th><th style="text-align:right;min-width:120px">Importe</th><th style="text-align:right;white-space:nowrap">% s/ventas</th>'+
+        '</tr></thead><tbody>'+
+        fila('Ventas brutas', ventas, '')+
+        fila('Comisiones de ML', comision, 'resta', 'real, orden por orden')+
+        fila('Costos de envío', envio, 'resta', 'real, orden por orden')+
+        fila('Ingreso neto de plataforma', ingresoNeto, 'sub')+
+        fila('CMV — costo de la mercadería', cmv, 'resta', 'costo de Odoo'+(costosData.odooSync?' al '+costosData.odooSync:'')+' · cubre el '+cmvCob.toFixed(0)+'% de las unidades')+
+        fila('Margen bruto', margenBruto, 'sub')+
+        fila('Publicidad (Product Ads)', ads, 'resta', 'inversión real del período')+
+        fila('Margen de contribución', contribucion, 'sub')+
+        fila(esReal?'Percepciones e IIBB':'IIBB (estimado)', iibb, 'resta', esReal?'dato de la factura de ML':'tasa efectiva de tu DDJJ')+
+        fila('Resultado antes de gastos fijos', antesFijos, 'sub')+
+        fila('Gastos fijos', fijos, 'resta', fijosMes?fmtP(fijosMes)+' por mes, prorrateado a '+dias+' días':'sin cargar')+
+        fila('RESULTADO FINAL', resultado, 'total')+
+        '</tbody></table></div>')+
+
+      panel('Gastos fijos del mes','Cargá tus montos mensuales: el P&L los prorratea al período elegido',
+        '<div class="tw"><table class="tbl"><thead><tr><th class="th-l" style="min-width:210px">Concepto</th><th style="text-align:right;min-width:150px">$ por mes</th><th style="width:40px"></th></tr></thead>'+
+        '<tbody>'+gfRows+'</tbody>'+
+        '<tfoot><tr style="font-weight:700;background:var(--bg2,#f6f7f9)">'+
+        '<td class="td-l">TOTAL MENSUAL</td><td style="text-align:right">'+fmtP(fijosMes)+'</td><td></td></tr>'+
+        '<tr><td class="td-l" style="color:var(--txt3);font-size:11px">Prorrateado a '+dias+' días</td>'+
+        '<td style="text-align:right;font-weight:700">'+fmtP(fijos)+'</td><td></td></tr></tfoot></table></div>'+
+        '<div style="padding:8px 14px;display:flex;justify-content:space-between;align-items:center">'+
+        '<button class="tbtn primary" onclick="gfAgregar()">+ Agregar línea</button>'+
+        '<span style="font-size:10px;color:var(--txt3)">Quedan guardados en este navegador</span></div>')+
+    '</div>'+
+
+    '<div class="info-banner"><div>Qué es real y qué no: <strong>comisiones, envíos, CMV y publicidad son datos reales</strong> del período, sumados uno por uno. '+
+      '<strong>'+(esReal?'Las percepciones salen de la factura de ML':'El IIBB es una estimación con la tasa efectiva de tu DDJJ — elegí un mes calendario completo para el dato real')+'</strong>. '+
+      'El CMV cubre el <strong>'+cmvCob.toFixed(0)+'%</strong> de las unidades vendidas: las que tienen costo cargado en Odoo'+
+      (costosData.odooSync?', con los costos sincronizados al <strong>'+costosData.odooSync+'</strong>':'')+'. '+
+      (fijosMes?'':'Los <strong>gastos fijos están en cero</strong> hasta que los cargues, así que el resultado final todavía no es tu ganancia real.')+'</div></div>'+
+
+    panel('A dónde va cada peso de venta','Distribución sobre las ventas brutas del período',
       '<div class="panel-grid">'+
       '<div style="padding:12px 14px">'+
-      [['Comisión ML (real)',cargosVenta,'r'],['Costo de envío (real)',costoEnvio,'o'],[esReal?'Percepciones (real)':'IIBB (estimado)',percepciones,'b'],['CMV mercadería (real · '+cmvCob.toFixed(0)+'% cob.)',cmv,'p']].map(function(c){
-        var pct=facturacion>0?(c[1]/facturacion*100):0;
-        return '<div class="brow"><div class="blbl" style="width:180px">'+c[0]+'</div><div class="btrk"><div class="bfil" style="width:'+pct.toFixed(0)+'%;background:var(--yd)"></div></div><div class="bval">'+fmtM(c[1])+'</div><div style="font-size:9.5px;color:var(--txt3);width:32px;text-align:right">'+pct.toFixed(1)+'%</div></div>';
+      [['Comisiones ML',comision],['Envíos',envio],['CMV',cmv],['Publicidad',ads],
+       [esReal?'Percepciones':'IIBB estimado',iibb],['Gastos fijos',fijos],['Ganancia',Math.max(0,resultado)]].map(function(c){
+        var pct=pc(c[1]);
+        return '<div class="brow"><div class="blbl" style="width:140px">'+c[0]+'</div>'+
+          '<div class="btrk"><div class="bfil" style="width:'+Math.min(100,pct).toFixed(0)+'%;background:var(--yd)"></div></div>'+
+          '<div class="bval">'+fmtM(c[1])+'</div>'+
+          '<div style="font-size:9.5px;color:var(--txt3);width:38px;text-align:right">'+pct.toFixed(1)+'%</div></div>';
       }).join('')+
       '</div>'+
-      '<div class="chart-wrap h200"><canvas id="ch-costos"></canvas></div>'+
+      '<div class="chart-wrap h240"><canvas id="ch-costos"></canvas></div>'+
       '</div>');
+
   mkChart('ch-costos','doughnut',
-    ['Comisión','Envío',esReal?'Percepciones':'IIBB','CMV','Neto parcial'],
-    [{data:[cargosVenta,costoEnvio,percepciones,cmv,neto],backgroundColor:['#ef4444','#f97316','#2563eb','#9333ea','#16a34a'],borderWidth:2,borderColor:'var(--bg)'}],
-    {plugins:{legend:{display:true,position:'right',labels:{color:'#4b5563',font:{size:9},boxWidth:10}}},scales:{x:{display:false},y:{display:false}}});
+    ['Comisiones','Envíos','CMV','Publicidad',esReal?'Percepciones':'IIBB','Gastos fijos','Ganancia'],
+    [{data:[comision,envio,cmv,ads,iibb,fijos,Math.max(0,resultado)],
+      backgroundColor:['#ef4444','#f97316','#9333ea','#2563eb','#0891b2','#64748b','#16a34a'],
+      borderWidth:2,borderColor:'var(--bg)'}],
+    {plugins:{legend:{display:true,position:'right',labels:{color:'#4b5563',font:{size:9},boxWidth:10}}},
+     scales:{x:{display:false},y:{display:false}}});
 }
 
 // FACTURACIÓN (cambio 12)
