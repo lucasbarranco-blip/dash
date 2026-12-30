@@ -1808,12 +1808,32 @@ function rMarketing() {
     {label:'Ingresos',data:rows.map(function(r){return Math.round(parseFloat(r.ingresos)||0);}),backgroundColor:'rgba(16,185,129,.75)',borderRadius:3}
   ],{plugins:{legend:{display:true,position:'top',labels:{color:'#4b5563',font:{size:9},boxWidth:10}}}});
 }
+// Filtro de estado de campañas: 'active' | 'paused' | 'all'
+var _campFiltro = 'active';
+function setCampFiltro(v){ _campFiltro = v; rCampanas(); }
+function _estNorm(e){
+  var s = String(e||'').toLowerCase();
+  if(s==='active'||s==='activa'||s==='enabled'||s==='running') return 'active';
+  if(s==='paused'||s==='pausada'||s==='idle') return 'paused';
+  return 'otro';
+}
+
 function rCampanas() {
   if(!marketingData){document.getElementById('page').innerHTML='<div class="loading-page"><div class="spinner"></div></div>';return;}
-  var d=marketingData, bq=d.bq||{}, cs=bq.camp||[], t=_adsTot(cs);
+  var d=marketingData, bq=d.bq||{}, todas=bq.camp||[];
+  var nAct=todas.filter(function(c){return _estNorm(c.estado)==='active';}).length;
+  var nPau=todas.filter(function(c){return _estNorm(c.estado)==='paused';}).length;
+  var cs = _campFiltro==='all' ? todas : todas.filter(function(c){ return _estNorm(c.estado)===_campFiltro; });
+  var t=_adsTot(cs);
+  var botones='<div style="display:flex;gap:4px">'+
+    [['active','Activas',nAct],['paused','Pausadas',nPau],['all','Todas',todas.length]].map(function(b){
+      return '<button class="tbtn'+(_campFiltro===b[0]?' primary':'')+'" onclick="setCampFiltro(\''+b[0]+'\')">'+b[1]+' ('+b[2]+')</button>';
+    }).join('')+'</div>';
+  var sub='Ordenadas por inversión · '+(bq.desde||'')+' → '+(bq.hasta||'')+
+    (_campFiltro!=='all' ? ' · mostrando '+cs.length+' de '+todas.length : '');
   document.getElementById('page').innerHTML=
     _adsAviso(d)+
-    panel('Campañas','Ordenadas por inversión · '+(bq.desde||'')+' → '+(bq.hasta||''),
+    panel('Campañas', sub,
       cs.length?
       '<div class="tw"><table class="tbl"><thead><tr><th>#</th><th class="th-l">Campaña</th><th class="th-l">Estado</th><th>Inversión</th><th>Ingresos</th><th>ROAS</th><th>ACOS</th><th>Clics</th><th>CTR</th><th>CPC</th><th>Ventas</th></tr></thead><tbody>'+
       cs.map(function(c,i){
@@ -1834,7 +1854,9 @@ function rCampanas() {
       '<td>'+(t.roas?t.roas.toFixed(2)+'x':'—')+'</td><td>'+(t.acos?t.acos.toFixed(1)+'%':'—')+'</td>'+
       '<td>'+fmt(t.clics)+'</td><td>'+t.ctr.toFixed(2)+'%</td><td>'+(t.cpc?fmtP(t.cpc):'—')+'</td><td>'+fmt(t.ventas)+'</td>'+
       '</tr></tfoot></table></div>':
-      '<div class="empty">Sin campañas con datos en el período elegido</div>')+
+      '<div class="empty">'+(todas.length
+        ? 'Ninguna campaña '+(_campFiltro==='active'?'activa':'pausada')+' en el período elegido — probá con «Todas»'
+        : 'Sin campañas con datos en el período elegido')+'</div>', botones)+
     '<div style="font-size:10px;color:var(--txt3);margin-top:8px">Fuente: <code>ganga_home.v_kpi_ads</code> en BigQuery. Panel de ML: <a href="https://ads.mercadolibre.com.ar/hub/summary" target="_blank" style="color:var(--b)">ads.mercadolibre.com.ar/hub/summary</a></div>';
 }
 
