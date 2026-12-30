@@ -1824,8 +1824,24 @@ function rMarketing() {
     kc('Impresiones',fmt(t.impresiones),null,'')+
     kc('CPC promedio',t.cpc?fmtP(t.cpc):'—',null,'')+
     '</div>'+
-    panel('Inversión vs ingresos por día','Product Ads · '+(bq.desde||'')+' → '+(bq.hasta||''),
+    panel('Inversión, ingresos y ROAS por día','Product Ads · '+(bq.desde||'')+' → '+(bq.hasta||''),
       rows.length?'<div class="chart-wrap h300"><canvas id="ch-ads-dia"></canvas></div>':'<div class="empty">Sin datos de Ads en el período elegido</div>')+
+    panel('Detalle por día', rows.length?rows.length+' días con datos':'',
+      rows.length?
+      '<div class="tw"><table class="tbl"><thead><tr><th class="th-l">Día</th><th>Inversión</th><th>Ingresos</th>'+
+      '<th>ROAS</th><th>ACOS</th><th>Clics</th><th>CTR</th><th>CPC</th><th>Ventas</th></tr></thead><tbody>'+
+      rows.slice().reverse().map(function(r){
+        var inv=parseFloat(r.inversion)||0, ing=parseFloat(r.ingresos)||0,
+            cl=parseFloat(r.clics)||0, im=parseFloat(r.impresiones)||0, vt=parseFloat(r.ventas)||0;
+        var roas=inv>0?ing/inv:0, acos=ing>0?inv/ing*100:0, ctr=im>0?cl/im*100:0, cpc=cl>0?inv/cl:0;
+        var rc=roas>=5?'g-txt':roas>=3?'y-txt':'r-txt';
+        return '<tr><td class="td-l"><span class="mono">'+String(r.fecha).slice(5)+'</span></td>'+
+          '<td>'+fmtP(inv)+'</td><td class="g-txt">'+fmtP(ing)+'</td>'+
+          '<td class="'+rc+'" style="font-weight:700">'+(roas?roas.toFixed(2)+'x':'—')+'</td>'+
+          '<td>'+(acos?acos.toFixed(1)+'%':'—')+'</td>'+
+          '<td>'+fmt(cl)+'</td><td>'+ctr.toFixed(2)+'%</td><td>'+fmtP(cpc)+'</td><td>'+fmt(vt)+'</td></tr>';
+      }).join('')+'</tbody></table></div>'
+      :'<div class="empty">Sin datos de Ads en el período elegido</div>')+
     '<div class="panel-grid">'+
     panel('Origen de tus ventas','Publicidad vs orgánicas',
       '<div style="padding:12px 14px">'+
@@ -1845,9 +1861,13 @@ function rMarketing() {
     (d.seguidores?panel('Mi Página','',
       '<div style="padding:12px 14px;font-size:11px;color:var(--txt2)">Seguidores: <strong style="color:var(--txt)">'+fmt(d.seguidores)+'</strong>'+(d.nickname?' · @'+d.nickname:'')+'</div>'):'');
   if(rows.length) mkChart('ch-ads-dia','bar',lbl,[
-    {label:'Inversión',data:rows.map(function(r){return Math.round(parseFloat(r.inversion)||0);}),backgroundColor:'rgba(239,68,68,.75)',borderRadius:3},
-    {label:'Ingresos',data:rows.map(function(r){return Math.round(parseFloat(r.ingresos)||0);}),backgroundColor:'rgba(16,185,129,.75)',borderRadius:3}
-  ],{plugins:{legend:{display:true,position:'top',labels:{color:'#4b5563',font:{size:9},boxWidth:10}}}});
+    {label:'Inversión',data:rows.map(function(r){return Math.round(parseFloat(r.inversion)||0);}),backgroundColor:'rgba(239,68,68,.75)',borderRadius:3,yAxisID:'y',order:3},
+    {label:'Ingresos',data:rows.map(function(r){return Math.round(parseFloat(r.ingresos)||0);}),backgroundColor:'rgba(16,185,129,.75)',borderRadius:3,yAxisID:'y',order:2},
+    {type:'line',label:'ROAS',data:rows.map(function(r){var i=parseFloat(r.inversion)||0,g=parseFloat(r.ingresos)||0;return i>0?+(g/i).toFixed(2):null;}),
+     borderColor:'#2563eb',backgroundColor:'#2563eb',borderWidth:2,pointRadius:2,tension:.3,yAxisID:'y1',order:1,spanGaps:true}
+  ],{plugins:{legend:{display:true,position:'top',labels:{color:'#4b5563',font:{size:9},boxWidth:10}}},
+     scales:{y:{position:'left',ticks:{callback:function(v){return '$'+Math.round(v/1e6)+'M';}}},
+             y1:{position:'right',grid:{drawOnChartArea:false},ticks:{callback:function(v){return v+'x';}}}}});
 }
 // Filtro de estado de campañas: 'active' | 'paused' | 'all'
 var _campFiltro = 'active';
@@ -2538,8 +2558,27 @@ function rFull(){
   var fNom=function(i){
     return (i.permalink?'<a href="'+i.permalink+'" target="_blank" rel="noopener" style="color:inherit;text-decoration:none">'+cleanT(i.titulo)+'</a>':cleanT(i.titulo));
   };
+  var LIMITE=120;   // 4 meses
   var filaViejo=function(i,n){
-    var cob=i.uds30>0?Math.round(i.total/(i.uds30/30)):null;
+    var ritmo=i.uds30/30;
+    var cob=ritmo>0?Math.round(i.total/ritmo):null;
+    // Días que faltan para que las unidades más viejas cumplan 4 meses.
+    var falta = LIMITE - i.antig;
+    var faltaTxt = falta<=0 ? '<span class="r-txt" style="font-weight:700">ya pasó</span>'
+                 : (i.tope?'≤ ':'')+'<span class="'+(falta<30?'r-txt':falta<60?'o-txt':'y-txt')+'" style="font-weight:700">'+falta+'d</span>';
+    // Criterio: ¿se agota antes de los 4 meses al ritmo actual?
+    var crit, nota;
+    if(ritmo<=0){
+      crit=pill('Retirar','r'); nota='sin ventas en 30 días · '+fmt(i.total)+' u';
+    } else if(falta<=0){
+      var q0=Math.max(0,i.b90);
+      crit=pill('Retirar ya','r'); nota=fmt(q0)+' u ya pasaron los 4 meses';
+    } else if(cob!==null && cob<=falta){
+      crit=pill('Mantener','g'); nota='se agota en '+fmt(cob)+'d, antes del límite';
+    } else {
+      var quedan=Math.max(0,Math.round(i.total-ritmo*falta));
+      crit=pill('Retirar '+fmt(quedan)+' u','o'); nota='es lo que va a sobrar al día 120';
+    }
     return '<tr><td>'+(n+1)+'</td>'+
       '<td class="td-l"><div class="pname">'+fNom(i)+'</div><div class="mono" style="font-size:9px;color:var(--txt3)">'+i.sku+'</div></td>'+
       '<td style="font-weight:700">'+fmt(i.total)+'</td>'+
@@ -2547,7 +2586,9 @@ function rFull(){
       '<td class="r-txt" style="font-weight:700">'+fmt(i.b90)+'</td>'+
       '<td class="b-txt">'+fmt(i.uds30)+'</td>'+
       '<td>'+(cob===null?'<span class="r-txt">sin ventas</span>':(cob>180?'<span class="r-txt">'+fmt(cob)+'d</span>':fmt(cob)+'d')+'')+'</td>'+
-      '<td style="white-space:nowrap">'+(i.tope?'≥ '+hist+'d':i.antig+'d')+'</td></tr>';
+      '<td style="white-space:nowrap">'+(i.tope?'≥ '+hist+'d':i.antig+'d')+'</td>'+
+      '<td style="white-space:nowrap">'+faltaTxt+'</td>'+
+      '<td style="white-space:nowrap">'+crit+'<div style="font-size:9px;color:var(--txt3);margin-top:2px">'+nota+'</div></td></tr>';
   };
   var filaEntra=function(i,n){
     var cruza = i.tope ? null : _masDias(i.desde,60);
@@ -2612,10 +2653,11 @@ function rFull(){
         '</div>')+
     '</div>'+
 
-    panel('Stock antiguo por SKU','Unidades con 60 días o más, ordenado por cantidad',
+    panel('Stock antiguo por SKU','Unidades con 60 días o más · el criterio compara el ritmo de venta contra el límite de 4 meses',
       viejos.length?
       '<div class="tw"><table class="tbl"><thead><tr><th style="width:26px">#</th><th class="th-l" style="min-width:180px">Producto</th>'+
-      '<th>Stock total</th><th>60–89 días</th><th>90+ días</th><th>Vendidas 30d</th><th>Cobertura</th><th>Antigüedad</th></tr></thead><tbody>'+
+      '<th>Stock total</th><th>60–89 días</th><th>90+ días</th><th>Vendidas 30d</th><th>Cobertura</th><th>Antigüedad</th>'+
+      '<th>Faltan p/ 4 meses</th><th class="th-l" style="min-width:150px">Qué hacer</th></tr></thead><tbody>'+
       viejos.map(filaViejo).join('')+'</tbody></table></div>'+
       '<div class="tfoot"><span>'+viejos.length+' SKU con stock antiguo</span></div>'
       :'<div class="empty">✓ Sin stock de más de 60 días</div>')+
