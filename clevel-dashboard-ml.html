@@ -704,9 +704,21 @@ async function loadData() {
     processData();
     setConn('ok','BigQuery · ' + totalOrds.toLocaleString('es-AR') + ' ventas');
     updateSfoot();
+    refrescarSecundarios();
     loadEnvios();
 
   } catch(e) { setConn('error','Error'); showErr(e.message); }
+}
+
+// El período cambió: los datos que se piden con fechas quedaron viejos.
+// Se tiran y, si estás parado en una de esas secciones, se vuelven a pedir.
+function refrescarSecundarios() {
+  marketingData = null; mercadoData = null; costosData = null;
+  if (['marketing','mercado','costos'].indexOf(curNav) !== -1) {
+    document.getElementById('page').innerHTML =
+      '<div class="loading-page"><div class="spinner"></div><p style="color:var(--txt3);font-size:11px;margin-top:10px">Actualizando con el período nuevo...</p></div>';
+    loadSecondary(curNav);
+  }
 }
 
 function processData() {
