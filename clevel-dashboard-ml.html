@@ -310,7 +310,7 @@ var PAGES = {
   prediccion: { title:'IA & Predicciones',       sub:'Análisis inteligente y proyecciones',           tabs:['Insights IA','Proyección de stock'] },
   ejecutivo:  { title:'Resumen Ejecutivo IA',     sub:'Análisis del período redactado por IA',         tabs:['Resumen del período'] },
   marketing:  { title:'Marketing',               sub:'Campañas activas, seguidores y publicidad',     tabs:['Resumen','Campañas'] },
-  mercado:    { title:'Análisis de Mercado',     sub:'Competidores y posición en ML',                 tabs:['Tu posición','Competidores'] },
+  mercado:    { title:'Análisis de Mercado',     sub:'Dónde competís y dónde estás dejando ventas',   tabs:['Tu posición','Oportunidades'] },
   costos:     { title:'Costos & Rentabilidad',   sub:'Distribución de costos y margen estimado',      tabs:['Resumen de costos'] },
   facturacion:{ title:'Facturación',             sub:'Facturas y pagos de Mercado Libre',             tabs:['Historial de facturas'] },
   full:       { title:'Stock Full',              sub:'Inventario y métricas de Stock Full',           tabs:['Estado de Full'] },
@@ -763,7 +763,7 @@ async function loadSecondary(nav) {
       marketingData=base; },
     costos:      async () => { var r=await fetch(WORKER+'/costos');    costosData=await r.json();
       try { facturacionPeriodosData = await sbAll('/facturacion_periodos', 'select=period_key,cargos_total,percepciones_total,total_facturado'); } catch(e) { facturacionPeriodosData = []; } },
-    mercado:     async () => { var r=await fetch(WORKER+'/mercado');   mercadoData=await r.json(); },
+    mercado:     async () => { mercadoData = await loadMercadoBQ(); },
     facturacion: async () => { var r=await fetch(WORKER+'/facturacion'); facturacionData=await r.json(); },
     full:        async () => { var r=await fetch(WORKER+'/full');      fullData=await r.json(); },
   };
@@ -1838,23 +1838,242 @@ function rCampanas() {
     '<div style="font-size:10px;color:var(--txt3);margin-top:8px">Fuente: <code>ganga_home.v_kpi_ads</code> en BigQuery. Panel de ML: <a href="https://ads.mercadolibre.com.ar/hub/summary" target="_blank" style="color:var(--b)">ads.mercadolibre.com.ar/hub/summary</a></div>';
 }
 
-// ANÁLISIS DE MERCADO (cambio 4)
+// ══════════════════════════════════════════════════════════
+//  ANÁLISIS DE MERCADO — categorías reales de ML desde BigQuery
+// ══════════════════════════════════════════════════════════
+async function loadMercadoBQ(){
+  var desde=document.getElementById('f-desde').value||'2000-01-01';
+  var hasta=document.getElementById('f-hasta').value||'2999-12-31';
+  var p={desde:desde,hasta:hasta};
+  var sql =
+    "WITH v AS (SELECT CAST(item_id AS STRING) k, SUM(visitas) visitas FROM `"+DS+".visitas_diarias`"+
+    " WHERE fecha BETWEEN DATE(@desde) AND DATE(@hasta) GROUP BY 1),"+
+    " o AS (SELECT CAST(oi.item_id AS STRING) k, SUM(oi.cantidad) unidades,"+
+    " COUNT(DISTINCT oi.orden_id) ordenes, SUM(oi.precio_unitario*oi.cantidad) facturado"+
+    " FROM `"+DS+".orden_items` oi JOIN `"+DS+".ordenes` od ON od.id=oi.orden_id"+
+    " WHERE od.fecha BETWEEN DATE(@desde) AND DATE(@hasta) GROUP BY 1)"+
+    " SELECT CAST(p.id AS STRING) item_id, p.titulo, p.seller_sku sku,"+
+    " COALESCE(c.nombre,'Sin categoria') categoria, p.precio, p.precio_base, p.salud,"+
+    " p.cantidad_fotos, p.tipo_publicacion, p.logistic_type, p.permalink, p.stock_disponible stock,"+
+    " CAST(IFNULL(SAFE_CAST(p.es_catalogo AS BOOL),FALSE) AS STRING) es_catalogo,"+
+    " CAST(IFNULL(SAFE_CAST(p.envio_gratis AS BOOL),FALSE) AS STRING) envio_gratis,"+
+    " COALESCE(v.visitas,0) visitas, COALESCE(o.unidades,0) unidades,"+
+    " COALESCE(o.ordenes,0) ordenes, COALESCE(o.facturado,0) facturado"+
+    " FROM `"+DS+".publicaciones` p"+
+    " LEFT JOIN `"+DS+".categorias` c ON CAST(c.id AS STRING)=CAST(p.categoria_id AS STRING)"+
+    " LEFT JOIN v ON v.k=CAST(p.id AS STRING)"+
+    " LEFT JOIN o ON o.k=CAST(p.id AS STRING)"+
+    " WHERE p.estado='active'";
+  return { items: await bqRun(sql,p), desde:desde, hasta:hasta };
+}
+
+function _mkItems(){
+  return (((mercadoData||{}).items)||[]).map(function(r){
+    var vis=parseInt(r.visitas)||0, ord=parseInt(r.ordenes)||0;
+    var s=(r.salud==null||r.salud==='')?null:parseFloat(r.salud);
+    if(s!=null && !isNaN(s) && s<=1) s=s*100;
+    return {
+      id:r.item_id, titulo:r.titulo||'', sku:r.sku||'—',
+      cat:r.categoria||'Sin categoría',
+      precio:parseFloat(r.precio)||0, precioBase:parseFloat(r.precio_base)||0,
+      salud:(s==null||isNaN(s))?null:Math.round(s),
+      fotos:parseInt(r.cantidad_fotos)||0,
+      tipo:r.tipo_publicacion||'—', log:r.logistic_type||'—',
+      catalogo:String(r.es_catalogo)==='true', envioGratis:String(r.envio_gratis)==='true',
+      permalink:r.permalink||'', stock:parseInt(r.stock)||0,
+      visitas:vis, unidades:parseInt(r.unidades)||0, ordenes:ord,
+      facturado:parseFloat(r.facturado)||0,
+      conv: vis>0 ? ord/vis*100 : 0
+    };
+  });
+}
+function _porCat(items){
+  var m={};
+  items.forEach(function(it){
+    var c=m[it.cat]||(m[it.cat]={cat:it.cat,pubs:0,visitas:0,ordenes:0,unidades:0,facturado:0,
+      precioSum:0,saludSum:0,saludN:0,fotosSum:0,gratis:0,catalogo:0,full:0});
+    c.pubs++; c.visitas+=it.visitas; c.ordenes+=it.ordenes; c.unidades+=it.unidades;
+    c.facturado+=it.facturado; c.precioSum+=it.precio; c.fotosSum+=it.fotos;
+    if(it.salud!=null){ c.saludSum+=it.salud; c.saludN++; }
+    if(it.envioGratis) c.gratis++;
+    if(it.catalogo) c.catalogo++;
+    if(/fulfil/i.test(it.log)) c.full++;
+  });
+  return Object.keys(m).map(function(k){
+    var c=m[k];
+    c.precioProm = c.pubs ? c.precioSum/c.pubs : 0;
+    c.saludProm  = c.saludN ? c.saludSum/c.saludN : null;
+    c.fotosProm  = c.pubs ? c.fotosSum/c.pubs : 0;
+    c.conv       = c.visitas ? c.ordenes/c.visitas*100 : 0;
+    return c;
+  }).sort(function(a,b){ return b.facturado-a.facturado; });
+}
+function _convTxt(x){
+  var c = x>=3 ? 'g-txt' : x>=1.5 ? 'y-txt' : 'r-txt';
+  return '<span class="'+c+'">'+x.toFixed(2).replace('.',',')+'%</span>';
+}
+function _saludTxt(s){
+  if(s==null) return '<span style="color:var(--txt3)">—</span>';
+  var c = s>=70 ? 'g-txt' : s>=40 ? 'y-txt' : 'r-txt';
+  return '<span class="'+c+'">'+s+'%</span>';
+}
+function _mNombre(it){
+  var t=cleanT(it.titulo);
+  return it.permalink
+    ? '<a href="'+it.permalink+'" target="_blank" rel="noopener" style="color:inherit;text-decoration:none">'+t+'</a>'
+    : t;
+}
+
 function rMercado() {
   if(!mercadoData){document.getElementById('page').innerHTML='<div class="loading-page"><div class="spinner"></div></div>';return;}
-  var d=mercadoData,comp=d.competidores||{};
+  var items=_mkItems();
+  if(!items.length){document.getElementById('page').innerHTML='<div class="empty">Sin publicaciones activas en el período</div>';return;}
+  var cats=_porCat(items);
+  var tVis=items.reduce(function(s,i){return s+i.visitas;},0);
+  var tOrd=items.reduce(function(s,i){return s+i.ordenes;},0);
+  var tFac=items.reduce(function(s,i){return s+i.facturado;},0);
+  var convG=tVis?tOrd/tVis*100:0;
+  var precioProm=items.length?items.reduce(function(s,i){return s+i.precio;},0)/items.length:0;
+
+  var maxVis=cats.length?Math.max.apply(null,cats.map(function(c){return c.visitas;})):1;
+  var filas=cats.map(function(c,i){
+    var pct=maxVis?Math.round(c.visitas/maxVis*100):0;
+    return '<tr><td>'+(i+1)+'</td>'+
+      '<td class="td-l" style="font-weight:600">'+c.cat+'</td>'+
+      '<td>'+fmt(c.pubs)+'</td>'+
+      '<td class="b-txt" style="font-weight:700">'+fmt(c.visitas)+'</td>'+
+      '<td style="min-width:70px"><div class="btrk"><div class="bfil" style="width:'+pct+'%;background:var(--yd)"></div></div></td>'+
+      '<td style="font-weight:700">'+fmt(c.ordenes)+'</td>'+
+      '<td>'+_convTxt(c.conv)+'</td>'+
+      '<td class="g-txt" style="font-weight:700">'+fmtM(c.facturado)+'</td>'+
+      '<td>'+fmtP(c.precioProm)+'</td>'+
+      '<td>'+_saludTxt(c.saludProm==null?null:Math.round(c.saludProm))+'</td>'+
+      '</tr>';
+  }).join('');
+
+  // Cómo competís: mix de la cuenta
+  var LOG_NOM={fulfillment:'Full (depósito de ML)',cross_docking:'Colecta (ML retira)',
+    self_service:'Flex (entrega propia)',drop_off:'Agencia / Correo',xd_drop_off:'Agencia / Correo',
+    custom:'Acordado con el comprador',not_specified:'Sin especificar'};
+  var TIPO_NOM={gold_special:'Clásica',gold_pro:'Premium',gold:'Oro',silver:'Plata',
+    bronze:'Bronce',free:'Gratuita'};
+  var mix=function(campo,nombres){
+    var m={};
+    items.forEach(function(it){ var k=it[campo]||'—'; m[k]=(m[k]||0)+1; });
+    return Object.keys(m).sort(function(a,b){return m[b]-m[a];}).map(function(k){
+      return '<tr><td class="td-l">'+((nombres&&nombres[k])||k)+'</td><td style="font-weight:700">'+fmt(m[k])+'</td>'+
+             '<td>'+Math.round(m[k]/items.length*100)+'%</td></tr>';
+    }).join('');
+  };
+  var nGratis=items.filter(function(i){return i.envioGratis;}).length;
+  var nCat=items.filter(function(i){return i.catalogo;}).length;
+  var nFull=items.filter(function(i){return /fulfil/i.test(i.log);}).length;
+  var fotosProm=items.reduce(function(s,i){return s+i.fotos;},0)/items.length;
+  var saludN=items.filter(function(i){return i.salud!=null;});
+  var saludProm=saludN.length?saludN.reduce(function(s,i){return s+i.salud;},0)/saludN.length:null;
+
   document.getElementById('page').innerHTML=
-    panel('Tu posición en el mercado','Análisis de Mercado Libre · Hogar, Muebles y Jardín',
-      '<div style="padding:14px">'+
-      (comp.rank?'<div style="font-size:24px;font-weight:800;color:var(--txt);margin-bottom:4px">Posición #'+comp.rank+'</div>':'')+
-      (comp.total_sellers?'<div style="font-size:12px;color:var(--txt3);margin-bottom:12px">de '+fmt(comp.total_sellers)+' vendedores en tu categoría</div>':'')+
-      (comp.sales_amount?'<div style="font-size:12px;color:var(--txt2);margin-bottom:4px">Ventas brutas: <strong class="g-txt">'+fmtM(comp.sales_amount)+'</strong></div>':'')+
-      (comp.units_sold?'<div style="font-size:12px;color:var(--txt2)">Unidades: <strong>'+fmt(comp.units_sold)+'</strong></div>':'')+
-      (!comp.rank?'<div style="color:var(--txt3);font-size:11px">El análisis de competidores requiere acceso específico a la API de ML. Contactá a ML Business para habilitarlo.</div>':'')+
-      '</div>');
+    '<div class="kg">'+
+      kc('Categorías de ML', fmt(cats.length), {t:fmt(items.length)+' publicaciones activas', c:'ne'}, 'yt')+
+      kc('Visitas del período', fmt(tVis), {t:'tráfico que te llega', c:'ne'}, '')+
+      kc('Conversión', convG.toFixed(2).replace('.',',')+'%', {t:fmt(tOrd)+' ventas sobre '+fmt(tVis)+' visitas', c:convG>=2?'up':'ne'}, convG>=2?'gt':'yt')+
+      kc('Precio promedio', fmtP(precioProm), {t:fmtM(tFac)+' facturado', c:'ne'}, 'gt')+
+    '</div>'+
+
+    panel('Dónde competís','Categorías reales de Mercado Libre · ordenadas por facturación',
+      '<div class="tw"><table class="tbl"><thead><tr><th>#</th><th class="th-l" style="min-width:180px">Categoría</th>'+
+      '<th>Pubs.</th><th>Visitas</th><th>% tráfico</th><th>Ventas</th><th>Conv.</th><th>Facturación</th><th>Precio prom.</th><th>Salud</th>'+
+      '</tr></thead><tbody>'+filas+'</tbody></table></div>')+
+
+    '<div class="panel-grid">'+
+      panel('Cómo competís','Tipo de publicación',
+        '<div class="tw"><table class="tbl"><thead><tr><th class="th-l">Tipo</th><th>Pubs.</th><th>%</th></tr></thead><tbody>'+mix('tipo',TIPO_NOM)+'</tbody></table></div>')+
+      panel('Logística','Modo de envío de tus publicaciones',
+        '<div class="tw"><table class="tbl"><thead><tr><th class="th-l">Logística</th><th>Pubs.</th><th>%</th></tr></thead><tbody>'+mix('log',LOG_NOM)+'</tbody></table></div>')+
+    '</div>'+
+
+    '<div class="kg">'+
+      kc('Con envío gratis', Math.round(nGratis/items.length*100)+'%', {t:fmt(nGratis)+' publicaciones', c:'ne'}, '')+
+      kc('En Full', Math.round(nFull/items.length*100)+'%', {t:fmt(nFull)+' publicaciones', c:'ne'}, '')+
+      kc('En catálogo de ML', fmt(nCat), {t:'compiten por el primer lugar', c:'ne'}, nCat?'gt':'')+
+      kc('Salud promedio', saludProm==null?'—':Math.round(saludProm)+'%', {t:fotosProm.toFixed(1).replace('.',',')+' fotos por publicación', c:'ne'}, '')+
+    '</div>'+
+
+    '<div style="font-size:10px;color:var(--txt3);margin-top:4px">Fuente: <code>publicaciones</code>, <code>categorias</code>, <code>visitas_diarias</code> y <code>ordenes</code> en BigQuery. '+
+    'La comparación vendedor por vendedor no está acá porque la API de ML no expone datos de terceros sin habilitación especial.</div>';
 }
+
 function rCompetidores() {
   if(!mercadoData){document.getElementById('page').innerHTML='<div class="loading-page"><div class="spinner"></div></div>';return;}
-  document.getElementById('page').innerHTML='<div class="empty">Los datos de competidores individuales requieren habilitación especial en ML. Contactá a tu ejecutivo de Mercado Libre.</div>';
+  var items=_mkItems();
+  if(!items.length){document.getElementById('page').innerHTML='<div class="empty">Sin publicaciones activas en el período</div>';return;}
+  var cats=_porCat(items), ref={};
+  cats.forEach(function(c){ ref[c.cat]={conv:c.conv, precio:c.precioProm}; });
+  var N=15;
+
+  // 1) Mucho tráfico, poca conversión
+  var fuga=items.filter(function(it){
+    var r=ref[it.cat]||{conv:0};
+    return it.visitas>=50 && r.conv>0 && it.conv < r.conv*0.6;
+  }).sort(function(a,b){ return b.visitas-a.visitas; }).slice(0,N);
+
+  // 2) Más caros que el promedio de su categoría
+  var caros=items.filter(function(it){
+    var r=ref[it.cat]||{precio:0,conv:0};
+    return it.visitas>=30 && r.precio>0 && it.precio > r.precio*1.2 && it.conv < r.conv;
+  }).sort(function(a,b){
+    var ra=(ref[a.cat]||{precio:1}).precio, rb=(ref[b.cat]||{precio:1}).precio;
+    return (b.precio/rb)-(a.precio/ra);
+  }).slice(0,N);
+
+  // 3) Contenido flojo
+  var flojas=items.filter(function(it){
+    return it.visitas>0 && ((it.salud!=null && it.salud<70) || it.fotos<4);
+  }).sort(function(a,b){ return b.visitas-a.visitas; }).slice(0,N);
+
+  // 4) En catálogo de ML
+  var catal=items.filter(function(it){ return it.catalogo; })
+                 .sort(function(a,b){ return b.visitas-a.visitas; }).slice(0,N);
+
+  var tbl=function(data, cols, vacio){
+    if(!data.length) return '<div class="empty">'+vacio+'</div>';
+    var th='<tr><th style="width:26px">#</th><th class="th-l" style="min-width:170px">Publicación</th>'+
+           cols.map(function(c){return '<th>'+c.h+'</th>';}).join('')+'</tr>';
+    var rows=data.map(function(it,i){
+      return '<tr><td>'+(i+1)+'</td>'+
+        '<td class="td-l"><div class="pname">'+_mNombre(it)+'</div>'+
+        '<div style="font-size:9px;color:var(--txt3)">'+it.cat+'</div></td>'+
+        cols.map(function(c){return '<td style="font-size:11px;font-weight:700;white-space:nowrap">'+c.v(it)+'</td>';}).join('')+'</tr>';
+    }).join('');
+    return '<div class="tw"><table class="tbl"><thead>'+th+'</thead><tbody>'+rows+'</tbody></table></div>';
+  };
+
+  var cVis   = { h:'Visitas',  v:function(it){ return '<span class="b-txt">'+fmt(it.visitas)+'</span>'; } };
+  var cVtas  = { h:'Ventas',   v:function(it){ return fmt(it.ordenes); } };
+  var cConv  = { h:'Conv.',    v:function(it){ return _convTxt(it.conv); } };
+  var cConvC = { h:'Conv. cat.', v:function(it){ var r=ref[it.cat]||{conv:0}; return '<span style="color:var(--txt3)">'+r.conv.toFixed(2).replace('.',',')+'%</span>'; } };
+  var cPrec  = { h:'Precio',   v:function(it){ return fmtP(it.precio); } };
+  var cPrecC = { h:'vs. cat.', v:function(it){ var r=ref[it.cat]||{precio:0}; if(!r.precio) return '—'; var x=it.precio/r.precio; return '<span class="'+(x>1.5?'r-txt':'o-txt')+'">+'+Math.round((x-1)*100)+'%</span>'; } };
+  var cSalud = { h:'Salud',    v:function(it){ return _saludTxt(it.salud); } };
+  var cFotos = { h:'Fotos',    v:function(it){ return '<span class="'+(it.fotos<4?'r-txt':'')+'">'+it.fotos+'</span>'; } };
+  var cStock = { h:'Stock',    v:function(it){ return fmt(it.stock); } };
+
+  document.getElementById('page').innerHTML=
+    panel('Mucho tráfico, poca conversión','Publicaciones con 50+ visitas que convierten menos del 60% del promedio de su categoría — el tráfico ya lo tenés, se pierde en la página',
+      tbl(fuga, [cVis, cVtas, cConv, cConvC, cPrec, cSalud], '✓ Ninguna publicación con tráfico desaprovechado'))+
+
+    '<div class="panel-grid">'+
+      panel('Más caras que tu categoría','20% o más por encima del promedio de su categoría y convirtiendo por debajo',
+        tbl(caros, [cPrec, cPrecC, cVis, cConv], 'Sin publicaciones fuera de precio'))+
+      panel('Contenido flojo','Salud por debajo de 70% o menos de 4 fotos, con visitas',
+        tbl(flojas, [cSalud, cFotos, cVis, cConv], '✓ Todas las publicaciones con contenido completo'))+
+    '</div>'+
+
+    panel('Compitiendo en catálogo de ML','Acá peleás cabeza a cabeza por el primer lugar: gana precio, reputación y envío',
+      tbl(catal, [cVis, cVtas, cConv, cPrec, cStock], 'No tenés publicaciones en catálogo de ML'))+
+
+    '<div style="font-size:10px;color:var(--txt3);margin-top:4px">Las comparaciones son contra el promedio de tu propia categoría. '+
+    'Para contrastar contra otros vendedores hace falta habilitación de la API de ML.</div>';
 }
 
 // COSTOS (cambio 10)
