@@ -538,10 +538,18 @@ async function loadData() {
     } catch(e) {}
 
     // ── 5. Reputación (último snapshot, opcional) ──────────
-    var rep = {};
+    //  ML mide sobre los últimos 60 días, no sobre el período del tablero:
+    //  por eso además pedimos la base de ventas de esos 60 días.
+    var rep = {}, rep60 = {};
     try {
       var repRows = await sbOne('/reputacion_historica', 'select=*&order=fecha.desc&limit=1');
       rep = repRows[0] || {};
+    } catch(e) {}
+    try {
+      var r60 = await bqRun(
+        "SELECT COUNT(*) ventas60, COUNTIF(LOWER(IFNULL(estado,'')) IN ('cancelled','canceled','cancelada')) canc60 "+
+        "FROM `"+DS+".ordenes` WHERE fecha >= DATE_SUB(CURRENT_DATE(), INTERVAL 60 DAY)", null);
+      rep60 = r60[0] || {};
     } catch(e) {}
 
     // ── AGGREGACIÓN ────────────────────────────────────────
@@ -667,12 +675,21 @@ async function loadData() {
       },
       reputacion: {
         nivel:          rep.nivel || '—',
-        reclamos:       rep.reclamos_pct || 0,
-        reclamosMalo:   (rep.reclamos_pct||0) > 0.02,
-        cancelaciones:  cancRate,
-        cancelacMalo:   cancRate > 0.05,
-        demoras:        rep.demoras_pct || 0,
-        demorasMalo:    (rep.demoras_pct||0) > 0.10
+        estadoML:       rep.estado || '',
+        fecha:          rep.fecha || '',
+        // Valores propios de ML, medidos por ML sobre sus últimos 60 días.
+        // Límites vigentes de ML: reclamos 1% · canceladas por vos 0,5% · envíos 8%.
+        reclamos:       parseFloat(rep.reclamos_pct)||0,
+        reclamosMalo:   (parseFloat(rep.reclamos_pct)||0) > 0.01,
+        cancelaciones:  parseFloat(rep.cancelaciones_pct)||0,
+        cancelacMalo:   (parseFloat(rep.cancelaciones_pct)||0) > 0.005,
+        demoras:        parseFloat(rep.demoras_pct)||0,
+        demorasMalo:    (parseFloat(rep.demoras_pct)||0) > 0.08,
+        // Base de 60 días calculada sobre nuestras propias órdenes
+        ventas60:       parseInt(rep60.ventas60)||0,
+        canc60:         parseInt(rep60.canc60)||0,
+        // Cancelaciones del período filtrado (todas, incluidas las del comprador)
+        cancelPeriodo:  cancRate
       },
       stockItems: productos.map(function(p){
         var vp  = vPorProd[p.id] || { uds:0, fac:0 };
@@ -777,7 +794,7 @@ async function loadSecondary(nav) {
       try { facturacionPeriodosData = await sbAll('/facturacion_periodos', 'select=period_key,cargos_total,percepciones_total,total_facturado'); } catch(e) { facturacionPeriodosData = []; } },
     mercado:     async () => { mercadoData = await loadMercadoBQ(); },
     facturacion: async () => { var r=await fetch(WORKER+'/facturacion'); facturacionData=await r.json(); },
-    full:        async () => { var r=await fetch(WORKER+'/full');      fullData=await r.json(); },
+    full:        async () => { fullData = await loadFullBQ(); },
   };
   if (map[nav]) {
     try { await map[nav](); renderPage(); } catch(e) {}
@@ -2201,52 +2218,316 @@ function rFacturacion() {
 
 // STOCK FULL (cambio 11)
 function spaceCard(lbl,used,total){var rem=Math.max(0,(total||0)-(used||0)),pct=total>0?Math.round(used/total*100):0,col=pct>85?'var(--r)':pct>65?'var(--y)':'var(--b)';return '<div class="panel" style="flex:1;min-width:160px"><div class="ph"><div><div class="pt">'+lbl+'</div></div></div><div style="padding:10px 14px"><div style="font-size:22px;font-weight:800;color:'+col+'">'+fmt(used||0)+'</div><div style="font-size:10px;color:var(--txt3);margin-bottom:8px">unidades usadas</div><div class="btrk" style="height:8px;border-radius:4px;margin-bottom:5px"><div class="bfil" style="width:'+pct+'%;height:8px;border-radius:4px;background:'+col+'"></div></div><div style="display:flex;justify-content:space-between;font-size:10px"><span style="color:var(--txt3)">Usado: <strong>'+pct+'%</strong></span><span style="color:'+col+'">Libre: <strong>'+fmt(rem)+'</strong> ('+(100-pct)+'%)</span></div><div style="font-size:9px;color:var(--txt3);margin-top:4px">Capacidad: '+fmt(total||0)+'</div></div></div>';}
-function downloadFullExcel(){var items=FILTERED;if(!items.length){alert('Sin datos');return;}if(typeof XLSX==='undefined'){alert('Error: librería Excel no disponible');return;}var rows=[['MLA','SKU','Título','Variante','Ventas 30d','Ventas 7d','Stock apto','En camino','Ritmo /día','Estado']];items.forEach(function(it){var mla=String(it.sku||it.id||''),sku=(it.variaciones&&it.variaciones.length>0&&it.variaciones[0].sku)?it.variaciones[0].sku:'—';rows.push([mla,sku,cleanT(it.titulo),'—',it.unidsPeriodo||0,it.uds7||0,it.stock||0,0,it.promDiario?it.promDiario.toFixed(2):'0.00',it.stock===0?'Sin stock':it.stock<10?'Crítico':'Suficiente']);if(it.variaciones&&it.variaciones.length>0){it.variaciones.forEach(function(v){var lbl=(v.atributos||'Var').replace('Diseño de la tela: ','').replace('Nombre del diseño: ','');rows.push([mla,v.sku||'—',cleanT(it.titulo),lbl,0,0,v.stock||0,0,it.promDiario?it.promDiario.toFixed(2):'0.00',(v.stock||0)===0?'Sin stock':(v.stock||0)<5?'Crítico':'Suficiente']);});}});var ws=XLSX.utils.aoa_to_sheet(rows),wb=XLSX.utils.book_new();XLSX.utils.book_append_sheet(wb,ws,'Stock Full');XLSX.writeFile(wb,'stock-full-ganga-'+new Date().toISOString().slice(0,10)+'.xlsx');}
+function downloadFullExcel(){
+  if(!fullData||!(fullData.rows||[]).length){alert('Sin datos de Full');return;}
+  if(typeof XLSX==='undefined'){alert('Error: libreria Excel no disponible');return;}
+  var rows=[['MLA','SKU','Titulo','Stock total','Disponible','No disponible','Vendidas 30d','Ritmo/dia','Cobertura (dias)','60-89 dias','90+ dias','Antiguedad (dias)']];
+  (fullData.rows||[]).forEach(function(r){
+    var total=parseInt(r.total)||0,m30=parseInt(r.m30)||0,m60=parseInt(r.m60)||0,m90=parseInt(r.m90)||0;
+    var uds30=parseInt(r.uds30)||0, ritmo=uds30/30;
+    var desde=r.ult0?_masDias(r.ult0,1):fullData.pri;
+    rows.push([r.item_id,r.sku||'',r.titulo||'',total,parseInt(r.disp)||0,parseInt(r.nodisp)||0,
+      uds30, Number(ritmo.toFixed(2)), ritmo>0?Math.round(total/ritmo):'',
+      Math.max(0,m60-m90), m90, _diasEntre(desde, fullData.ult)]);
+  });
+  var ws=XLSX.utils.aoa_to_sheet(rows),wb=XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb,ws,'Stock Full');
+  XLSX.writeFile(wb,'stock-full-ganga-'+new Date().toISOString().slice(0,10)+'.xlsx');
+}
+// ══════════════════════════════════════════════════════════
+//  STOCK FULL — inventario real y antigüedad, desde BigQuery
+//  La antigüedad se mide como permanencia continua: las unidades
+//  que estuvieron presentes todos los días de la ventana.
+// ══════════════════════════════════════════════════════════
+async function loadFullBQ(){
+  var sql =
+    "WITH f AS (SELECT MAX(fecha) ult, MIN(fecha) pri FROM `"+DS+".stock_full`),"+
+    " d AS (SELECT fecha, inventory_id, ANY_VALUE(item_id) item_id, ANY_VALUE(seller_sku) sku,"+
+    " SUM(total) total, SUM(disponible) disp, SUM(no_disponible) nodisp, ANY_VALUE(no_disp_detalle) det"+
+    " FROM `"+DS+".stock_full` GROUP BY fecha, inventory_id),"+
+    " hoy AS (SELECT * FROM d WHERE fecha=(SELECT ult FROM f)),"+
+    " ag AS (SELECT inventory_id,"+
+    " MIN(IF(fecha>=DATE_SUB((SELECT ult FROM f),INTERVAL 30 DAY),total,NULL)) m30,"+
+    " MIN(IF(fecha>=DATE_SUB((SELECT ult FROM f),INTERVAL 60 DAY),total,NULL)) m60,"+
+    " MIN(IF(fecha>=DATE_SUB((SELECT ult FROM f),INTERVAL 90 DAY),total,NULL)) m90,"+
+    " MIN(total) mall, COUNT(DISTINCT fecha) dias,"+
+    " CAST(MAX(IF(total=0, fecha, NULL)) AS STRING) ult0 FROM d GROUP BY inventory_id),"+
+    " v AS (SELECT CAST(oi.item_id AS STRING) k, SUM(oi.cantidad) uds30"+
+    " FROM `"+DS+".orden_items` oi JOIN `"+DS+".ordenes` od ON od.id=oi.orden_id"+
+    " WHERE od.fecha >= DATE_SUB(CURRENT_DATE(), INTERVAL 30 DAY) GROUP BY 1)"+
+    " SELECT h.inventory_id, CAST(h.item_id AS STRING) item_id, h.sku, p.titulo,"+
+    " h.total, h.disp, h.nodisp, h.det,"+
+    " IFNULL(ag.m30,0) m30, IFNULL(ag.m60,0) m60, IFNULL(ag.m90,0) m90, IFNULL(ag.mall,0) mall,"+
+    " ag.dias, ag.ult0, IFNULL(v.uds30,0) uds30, p.permalink,"+
+    " CAST((SELECT ult FROM f) AS STRING) ult, CAST((SELECT pri FROM f) AS STRING) pri"+
+    " FROM hoy h LEFT JOIN ag USING(inventory_id)"+
+    " LEFT JOIN `"+DS+".publicaciones` p ON CAST(p.id AS STRING)=CAST(h.item_id AS STRING)"+
+    " LEFT JOIN v ON v.k=CAST(h.item_id AS STRING)"+
+    " WHERE h.total>0 ORDER BY h.total DESC";
+  var rows = await bqRun(sql, null);
+  return { rows: rows, ult: rows.length?rows[0].ult:'', pri: rows.length?rows[0].pri:'' };
+}
+
+function _fullTarifas(){
+  try { return JSON.parse(localStorage.getItem('full_tarifas')||'{}'); } catch(e){ return {}; }
+}
+function setFullTarifa(tramo, val){
+  var t=_fullTarifas(); t[tramo]=parseFloat(String(val).replace(/\./g,'').replace(',','.'))||0;
+  try { localStorage.setItem('full_tarifas', JSON.stringify(t)); } catch(e){}
+  rFull();
+}
+function _diasEntre(a,b){ return Math.round((new Date(b+'T00:00:00')-new Date(a+'T00:00:00'))/86400000); }
+function _masDias(f,n){ var d=new Date(f+'T00:00:00'); d.setDate(d.getDate()+n); return d.toISOString().slice(0,10); }
+function _fcorta(f){ var p=String(f||'').split('-'); return p.length===3 ? p[2]+'/'+p[1] : (f||'—'); }
+
 function rFull(){
   if(!fullData){document.getElementById('page').innerHTML='<div class="loading-page"><div class="spinner"></div></div>';return;}
-  var d=fullData,items=FILTERED;
-  var smU=d.small_medium_units||0,smC=d.small_medium_capacity||32000,lgU=d.large_units||0,lgC=d.large_capacity||4000;
-  var tableRows=items.map(function(it){
-    var mla=String(it.sku||it.id||'').slice(-12),sku=(it.variaciones&&it.variaciones.length>0&&it.variaciones[0].sku)?it.variaciones[0].sku:'—';
-    var sc=it.stock===0?'r-txt':it.stock<10?'y-txt':'g-txt',slbl=it.stock===0?pill('Sin stock','r'):it.stock<10?pill('Crítico','y'):pill('Suficiente','g');
-    return '<tr><td style="font-size:10px;color:var(--txt3)">'+mla+'</td><td style="font-size:10px;color:var(--txt3)">'+sku+'</td><td><div class="pname">'+cleanT(it.titulo)+'</div></td><td style="font-size:10px;color:var(--txt2)">—</td><td class="'+(it.unidsPeriodo>0?'g-txt':'ne')+'" style="font-weight:700">'+fmt(it.unidsPeriodo||0)+'</td><td class="b-txt">'+fmt(it.uds7||0)+'</td><td class="'+sc+'" style="font-weight:700">'+fmt(it.stock||0)+'</td><td style="color:var(--txt3)">—</td><td><span class="mono">'+(it.promDiario?it.promDiario.toFixed(2):'-')+'/d</span></td><td>'+slbl+'</td></tr>';
+  var ult=fullData.ult, pri=fullData.pri;
+  var hist = (ult&&pri) ? _diasEntre(pri,ult) : 0;
+  var items=(fullData.rows||[]).map(function(r){
+    var total=parseInt(r.total)||0, m30=parseInt(r.m30)||0, m60=parseInt(r.m60)||0, m90=parseInt(r.m90)||0;
+    var desde = r.ult0 ? _masDias(r.ult0,1) : pri;
+    return {
+      inv:r.inventory_id, id:r.item_id, sku:r.sku||'—',
+      titulo:r.titulo||('MLA '+(r.item_id||'')), permalink:r.permalink||'',
+      total:total, disp:parseInt(r.disp)||0, nodisp:parseInt(r.nodisp)||0, det:r.det||'',
+      m30:m30, m60:m60, m90:m90, mall:parseInt(r.mall)||0,
+      uds30:parseInt(r.uds30)||0,
+      b90:m90, b60:Math.max(0,m60-m90), b30:Math.max(0,m30-m60), b0:Math.max(0,total-m30),
+      desde:desde, antig:(ult&&desde)?_diasEntre(desde,ult):0, tope:!r.ult0
+    };
+  });
+  if(!items.length){document.getElementById('page').innerHTML='<div class="empty">Sin stock en Full</div>';return;}
+
+  var S=function(f){ return items.reduce(function(s,i){return s+f(i);},0); };
+  var total=S(function(i){return i.total;}), disp=S(function(i){return i.disp;}), nodisp=S(function(i){return i.nodisp;});
+  var u90=S(function(i){return i.b90;}), u60=S(function(i){return i.b60;}),
+      u30=S(function(i){return i.b30;}), u0=S(function(i){return i.b0;});
+  var pct=function(n){ return total?Math.round(n/total*100):0; };
+
+  // Desglose de lo no disponible
+  var est={};
+  items.forEach(function(i){
+    if(!i.det) return;
+    try { JSON.parse(i.det).forEach(function(e){ est[e.status]=(est[e.status]||0)+(e.quantity||0); }); } catch(e){}
+  });
+  var NOM={withdrawal:'Retiro pedido',lost:'Perdido por ML',damaged:'Dañado',
+    internalProcess:'Proceso interno de ML',transfer:'En transferencia',notSupported:'No admitido'};
+  var estRows=Object.keys(est).sort(function(a,b){return est[b]-est[a];}).map(function(k){
+    return '<tr><td class="td-l">'+(NOM[k]||k)+'</td><td style="font-weight:700">'+fmt(est[k])+'</td>'+
+           '<td>'+(nodisp?Math.round(est[k]/nodisp*100):0)+'%</td></tr>';
   }).join('');
+
+  // Tarifas de almacenamiento prolongado (las carga el usuario desde el panel de ML)
+  var T=_fullTarifas(), t60=T.t60||0, t90=T.t90||0;
+  var cargo = u60*t60 + u90*t90;
+  var inp=function(id,val,ph){
+    return '<input id="'+id+'" type="number" min="0" step="1" value="'+(val||'')+'" placeholder="'+ph+'" '+
+      'onchange="setFullTarifa(\''+id+'\',this.value)" '+
+      'style="width:90px;padding:3px 6px;border:1px solid var(--border);border-radius:5px;font-size:11px">';
+  };
+
+  // Antigüedad por SKU
+  var viejos=items.filter(function(i){return i.b60+i.b90>0;})
+    .sort(function(a,b){ return (b.b60+b.b90)-(a.b60+a.b90); });
+  var porEntrar=items.filter(function(i){return i.b30>0;})
+    .sort(function(a,b){ return b.b30-a.b30; });
+
+  var fNom=function(i){
+    return (i.permalink?'<a href="'+i.permalink+'" target="_blank" rel="noopener" style="color:inherit;text-decoration:none">'+cleanT(i.titulo)+'</a>':cleanT(i.titulo));
+  };
+  var filaViejo=function(i,n){
+    var cob=i.uds30>0?Math.round(i.total/(i.uds30/30)):null;
+    return '<tr><td>'+(n+1)+'</td>'+
+      '<td class="td-l"><div class="pname">'+fNom(i)+'</div><div class="mono" style="font-size:9px;color:var(--txt3)">'+i.sku+'</div></td>'+
+      '<td style="font-weight:700">'+fmt(i.total)+'</td>'+
+      '<td class="o-txt" style="font-weight:700">'+fmt(i.b60)+'</td>'+
+      '<td class="r-txt" style="font-weight:700">'+fmt(i.b90)+'</td>'+
+      '<td class="b-txt">'+fmt(i.uds30)+'</td>'+
+      '<td>'+(cob===null?'<span class="r-txt">sin ventas</span>':(cob>180?'<span class="r-txt">'+fmt(cob)+'d</span>':fmt(cob)+'d')+'')+'</td>'+
+      '<td style="white-space:nowrap">'+(i.tope?'≥ '+hist+'d':i.antig+'d')+'</td></tr>';
+  };
+  var filaEntra=function(i,n){
+    var cruza = i.tope ? null : _masDias(i.desde,60);
+    return '<tr><td>'+(n+1)+'</td>'+
+      '<td class="td-l"><div class="pname">'+fNom(i)+'</div><div class="mono" style="font-size:9px;color:var(--txt3)">'+i.sku+'</div></td>'+
+      '<td class="y-txt" style="font-weight:700">'+fmt(i.b30)+'</td>'+
+      '<td>'+(i.tope?'≥ '+hist+'d':i.antig+'d')+'</td>'+
+      '<td style="white-space:nowrap">'+(cruza?_fcorta(cruza):'ya pasó')+'</td>'+
+      '<td class="b-txt">'+fmt(i.uds30)+'</td></tr>';
+  };
+
+  var tablaFull=items.map(function(i){
+    var ritmo=i.uds30/30, cob=ritmo>0?Math.round(i.total/ritmo):null;
+    var sc=i.total===0?'r-txt':i.total<10?'y-txt':'g-txt';
+    return '<tr><td class="mono" style="font-size:10px;color:var(--txt3)">'+i.id+'</td>'+
+      '<td class="mono" style="font-size:10px;color:var(--txt3)">'+i.sku+'</td>'+
+      '<td class="td-l"><div class="pname">'+fNom(i)+'</div></td>'+
+      '<td class="'+sc+'" style="font-weight:700">'+fmt(i.total)+'</td>'+
+      '<td class="g-txt">'+fmt(i.disp)+'</td>'+
+      '<td class="'+(i.nodisp?'o-txt':'')+'">'+fmt(i.nodisp)+'</td>'+
+      '<td class="b-txt">'+fmt(i.uds30)+'</td>'+
+      '<td><span class="mono">'+ritmo.toFixed(2)+'/d</span></td>'+
+      '<td>'+(cob===null?'<span class="r-txt">—</span>':fmt(cob)+'d')+'</td>'+
+      '<td class="'+(i.b60+i.b90>0?'o-txt':'')+'" style="font-weight:700">'+fmt(i.b60+i.b90)+'</td></tr>';
+  }).join('');
+
+  var barra=function(lbl,n,color){
+    return '<div style="margin-bottom:8px"><div style="display:flex;justify-content:space-between;font-size:11px;margin-bottom:3px">'+
+      '<span style="color:var(--txt2)">'+lbl+'</span>'+
+      '<span style="font-weight:700">'+fmt(n)+' u · '+pct(n)+'%</span></div>'+
+      '<div class="btrk"><div class="bfil" style="width:'+pct(n)+'%;background:'+color+'"></div></div></div>';
+  };
+
   document.getElementById('page').innerHTML=
-    '<div style="margin-bottom:12px"><div style="font-size:10px;font-weight:700;color:var(--txt2);margin-bottom:8px;text-transform:uppercase;letter-spacing:.5px">Espacio utilizado en Full</div><div style="display:flex;gap:12px;flex-wrap:wrap">'+spaceCard('Pequeños / Medianos',smU,smC)+spaceCard('Grandes',lgU,lgC)+'</div></div>'+
-    '<div class="kg4" style="margin-bottom:12px">'+kc('Puntaje calidad',d.quality_score?d.quality_score+'pts':'—',null,d.quality_score>=80?'gt':'')+kc('Sin ventas 30d',d.no_sales_pct?d.no_sales_pct+'%':'0%',{t:'límite ML: 2%',c:(d.no_sales_pct||0)>2?'dn':'up'},(d.no_sales_pct||0)>2?'rt':'gt')+kc('Con antigüedad',d.old_stock_pct?d.old_stock_pct+'%':'0%',{t:'límite ML: 4%',c:(d.old_stock_pct||0)>4?'dn':'up'},(d.old_stock_pct||0)>4?'rt':'gt')+kc('Calidad del stock',d.quality_label||'—',null,d.quality_label==='Buena calidad'?'gt':'yt')+'</div>'+
-    panel('Publicaciones en Stock Full',items.length+' productos',
-      '<div style="padding:6px 14px;display:flex;justify-content:flex-end"><button class="tbtn primary" onclick="downloadFullExcel()" style="display:flex;align-items:center;gap:5px">⬇ Descargar Excel para planificación</button></div>'+
-      '<div class="tw"><table class="tbl"><thead><tr><th style="font-size:10px">MLA</th><th style="font-size:10px">SKU</th><th class="th-l" style="min-width:180px">Título</th><th class="th-l">Variante</th><th>Ventas 30d</th><th>Ventas 7d</th><th>Stock apto</th><th>En camino</th><th>Ritmo</th><th>Estado</th></tr></thead><tbody>'+tableRows+'</tbody></table><div class="tfoot"><span>'+items.length+' publicaciones</span></div></div>');
+    '<div style="font-size:10px;color:var(--txt3);margin-bottom:8px">Inventario de Full al <strong>'+ult+'</strong> · histórico disponible desde '+pri+' ('+hist+' días)</div>'+
+
+    '<div class="kg">'+
+      kc('Unidades en Full', fmt(total), {t:fmt(items.length)+' SKU con stock', c:'ne'}, 'yt')+
+      kc('Disponibles para venta', fmt(disp), {t:pct(disp)+'% del total', c:'up'}, 'gt')+
+      kc('No disponibles', fmt(nodisp), {t:'retiros, perdidos, en proceso', c:nodisp?'dn':'ne'}, nodisp?'rt':'')+
+      kc('Con 60+ días', fmt(u60+u90), {t:pct(u60+u90)+'% del stock · entra en cargo', c:(u60+u90)?'dn':'up'}, (u60+u90)?'rt':'gt')+
+    '</div>'+
+
+    '<div class="panel-grid">'+
+      panel('Antigüedad del stock','Unidades que estuvieron presentes todos los días de cada ventana',
+        '<div style="padding:12px 14px">'+
+        barra('Menos de 30 días', u0, 'var(--g)')+
+        barra('30 a 59 días', u30, '#eab308')+
+        barra('60 a 89 días — entra en cargo', u60, '#f97316')+
+        barra('90 días o más', u90, 'var(--r)')+
+        '<div style="font-size:10px;color:var(--txt3);margin-top:6px">El histórico arranca el '+pri+', así que la antigüedad máxima medible es '+hist+' días.</div>'+
+        '</div>')+
+      panel('Cargo por almacenamiento prolongado','Cargá las tarifas de tu panel de ML y el cálculo se actualiza',
+        '<div style="padding:12px 14px">'+
+        '<table class="tbl" style="margin-bottom:10px"><thead><tr><th class="th-l">Tramo</th><th>Unidades</th><th>$ por unidad/mes</th><th>Cargo mensual</th></tr></thead><tbody>'+
+        '<tr><td class="td-l">60 a 89 días</td><td style="font-weight:700">'+fmt(u60)+'</td><td>'+inp('t60',t60,'0')+'</td><td class="'+(u60*t60?'r-txt':'')+'" style="font-weight:700">'+(t60?fmtP(u60*t60):'—')+'</td></tr>'+
+        '<tr><td class="td-l">90 días o más</td><td style="font-weight:700">'+fmt(u90)+'</td><td>'+inp('t90',t90,'0')+'</td><td class="'+(u90*t90?'r-txt':'')+'" style="font-weight:700">'+(t90?fmtP(u90*t90):'—')+'</td></tr>'+
+        '</tbody><tfoot><tr style="font-weight:700;background:var(--bg2,#f6f7f9)"><td class="td-l">TOTAL</td><td>'+fmt(u60+u90)+'</td><td></td>'+
+        '<td class="'+(cargo?'r-txt':'')+'">'+(cargo?fmtP(cargo):'—')+'</td></tr></tfoot></table>'+
+        (cargo?'':'<div style="font-size:11px;color:var(--txt3)">Escribí el costo por unidad/mes de cada tramo. Lo sacás de <a href="https://www.mercadolibre.com.ar/ayuda/costos-full_3190" target="_blank" style="color:var(--b)">Costos de Full</a> en tu cuenta: varía según el tamaño del producto, por eso no viene cargado.</div>')+
+        '<div style="font-size:10px;color:var(--txt3);margin-top:8px">Las tarifas quedan guardadas en este navegador.</div>'+
+        '</div>')+
+    '</div>'+
+
+    panel('Stock antiguo por SKU','Unidades con 60 días o más, ordenado por cantidad',
+      viejos.length?
+      '<div class="tw"><table class="tbl"><thead><tr><th style="width:26px">#</th><th class="th-l" style="min-width:180px">Producto</th>'+
+      '<th>Stock total</th><th>60–89 días</th><th>90+ días</th><th>Vendidas 30d</th><th>Cobertura</th><th>Antigüedad</th></tr></thead><tbody>'+
+      viejos.map(filaViejo).join('')+'</tbody></table></div>'+
+      '<div class="tfoot"><span>'+viejos.length+' SKU con stock antiguo</span></div>'
+      :'<div class="empty">✓ Sin stock de más de 60 días</div>')+
+
+    panel('Próximas a entrar en cargo','Unidades de 30 a 59 días: cuándo cruzan los 60',
+      porEntrar.length?
+      '<div class="tw"><table class="tbl"><thead><tr><th style="width:26px">#</th><th class="th-l" style="min-width:180px">Producto</th>'+
+      '<th>Unidades</th><th>Antigüedad</th><th>Cruza los 60 días</th><th>Vendidas 30d</th></tr></thead><tbody>'+
+      porEntrar.map(filaEntra).join('')+'</tbody></table></div>'+
+      '<div class="tfoot"><span>'+porEntrar.length+' SKU</span></div>'
+      :'<div class="empty">Sin unidades en ese tramo</div>')+
+
+    '<div class="panel-grid">'+
+      panel('Unidades no disponibles','Por qué ML no las puede vender',
+        estRows?'<div class="tw"><table class="tbl"><thead><tr><th class="th-l">Motivo</th><th>Unidades</th><th>%</th></tr></thead><tbody>'+estRows+'</tbody></table></div>'
+        :'<div class="empty">✓ Todo el stock disponible</div>')+
+      panel('Qué hacer con el stock antiguo','',
+        '<div style="padding:12px 14px;font-size:11px;color:var(--txt2);line-height:1.7">'+
+        'Las unidades que pasan los 60 días en el depósito de ML empiezan a pagar almacenamiento prolongado, y el cargo sube en cada tramo. '+
+        'Con '+fmt(u60+u90)+' unidades ya en esa situación ('+pct(u60+u90)+'% del stock), las tres salidas son: '+
+        'bajarles el precio o meterlas en campaña para que roten, retirarlas del depósito, o dejar de reponerlas y venderlas por Flex. '+
+        'Mirá primero las que están sin ventas en 30 días: esas no van a rotar solas.</div>')+
+    '</div>'+
+
+    panel('Todo el inventario en Full', fmt(items.length)+' SKU · '+fmt(total)+' unidades',
+      '<div style="padding:6px 14px;display:flex;justify-content:flex-end"><button class="tbtn primary" onclick="downloadFullExcel()">⬇ Descargar Excel</button></div>'+
+      '<div class="tw"><table class="tbl"><thead><tr><th style="font-size:10px">MLA</th><th style="font-size:10px">SKU</th>'+
+      '<th class="th-l" style="min-width:180px">Título</th><th>Total</th><th>Disponible</th><th>No disp.</th>'+
+      '<th>Vendidas 30d</th><th>Ritmo</th><th>Cobertura</th><th>60+ días</th></tr></thead><tbody>'+tablaFull+'</tbody></table></div>')+
+
+    '<div style="font-size:10px;color:var(--txt3);margin-top:4px">Fuente: <code>stock_full</code> (snapshot diario) y <code>ordenes</code> en BigQuery. '+
+    'La antigüedad es una estimación por permanencia continua: cuántas unidades estuvieron en el depósito todos los días de la ventana.</div>';
 }
 
 // REPUTACIÓN
 function rReputacion() {
-  var rep=D.reputacion||{},m=D.metricas;
+  var rep=D.reputacion||{};
   var names={'5_green':'Verde (excelente)','4_light_green':'Verde claro','3_yellow':'Amarillo','2_orange':'Naranja','1_red':'Rojo (crítico)'};
   var pcts={'5_green':100,'4_light_green':80,'3_yellow':60,'2_orange':40,'1_red':20};
   var colors={'5_green':'var(--g)','4_light_green':'#84cc16','3_yellow':'#eab308','2_orange':'#f97316','1_red':'var(--r)'};
-  var name=names[rep.nivel]||rep.nivel||'—',isGood=rep.nivel==='5_green'||rep.nivel==='4_light_green';
-  var cancelDet=D.canceladasDetalle||[];
-  var vendMotivos=['seller','venta_por_error','fuera_de_stock','precio_incorrecto','descripcion_incorrecta'];
-  var cancelAfectan=cancelDet.filter(function(c2){if(!c2.motivo||c2.motivo==='—')return true;var mo=c2.motivo.toLowerCase();return vendMotivos.some(function(k){return mo.includes(k);});});
-  var nCancelAf=Math.max(cancelAfectan.length,Math.round((m.ventas||0)*(rep.cancelaciones||0)));
-  var nReclamos=Math.round((m.ventas||0)*(rep.reclamos||0));
-  var nDemoras=Math.round((m.ventas||0)*(rep.demoras||0));
-  var idsCancel=cancelAfectan.map(function(c2){return c2.id;}).slice(0,12);
+  var NIVELML={platinum:'MercadoLíder Platinum',gold:'MercadoLíder Gold',silver:'MercadoLíder',none:'Sin nivel'};
+  var name=names[rep.nivel]||rep.nivel||'—';
+  var isGood=rep.nivel==='5_green'||rep.nivel==='4_light_green';
+  var base=rep.ventas60||0;
+  var hoy=new Date().toISOString().slice(0,10);
+  var atraso=rep.fecha?Math.round((new Date(hoy)-new Date(rep.fecha))/864e5):null;
+
+  // Tarjeta igual a la del panel de ML: valor, cantidad afectada y limite.
+  var tarjeta=function(titulo,pct,limite,cant,nota){
+    var tiene = pct!=null;
+    var ok = tiene && pct<=limite;
+    var color = !tiene?'var(--txt3)':ok?'var(--g)':'var(--r)';
+    return '<div class="panel" style="margin-bottom:0"><div class="ph"><div><div class="pt">'+titulo+'</div></div></div>'+
+      '<div style="padding:12px 14px">'+
+      '<div style="font-size:26px;font-weight:800;color:'+color+'">'+(tiene?(pct*100).toFixed(2).replace('.',',')+'%':'—')+'</div>'+
+      '<div style="font-size:11px;color:var(--txt3);margin:2px 0 8px">'+(tiene?('Son '+fmt(cant)+' de tus ventas'):nota||'Sin dato sincronizado')+'</div>'+
+      (tiene?pill('Límite de ML: '+(limite*100).toString().replace('.',',')+'%', ok?'g':'r'):'')+
+      (tiene?'<div style="font-size:11px;margin-top:8px;color:'+color+';font-weight:600">'+(ok?'Por debajo del límite':'Por encima del límite')+'</div>':'')+
+      '</div></div>';
+  };
+
+  var pReclamos=rep.reclamos!=null?rep.reclamos:null;
+  var pCancel=rep.cancelaciones!=null?rep.cancelaciones:null;
+  var pEnvios=rep.demoras!=null?rep.demoras:null;
+
   document.getElementById('page').innerHTML=
-    '<div class="kg4">'+kc('Nivel',name,null,isGood?'gt':'rt')+kc('Reclamos',rep.reclamos>0?(rep.reclamos*100).toFixed(2)+'%':'0%',{t:rep.reclamosMalo?'⚠ >2%':'✓ OK',c:rep.reclamosMalo?'dn':'up'},rep.reclamosMalo?'rt':'gt')+kc('Cancelaciones (vendedor)',rep.cancelaciones>0?(rep.cancelaciones*100).toFixed(2)+'%':'0%',{t:'solo iniciadas por vendedor · límite 5%',c:rep.cancelacMalo?'dn':'up'},rep.cancelacMalo?'rt':'gt')+kc('Demoras',rep.demoras>0?(rep.demoras*100).toFixed(2)+'%':'0%',{t:rep.demorasMalo?'⚠ >10%':'✓ OK',c:rep.demorasMalo?'dn':'up'},rep.demorasMalo?'rt':'gt')+'</div>'+
-    '<div class="panel"><div class="ph"><div><div class="pt">Termómetro de reputación</div></div></div><div style="padding:16px 18px"><div style="font-size:26px;font-weight:800;color:'+(colors[rep.nivel]||'var(--txt)')+'">'+name+'</div><div class="rep-meter"><div class="rep-fill" style="width:'+(pcts[rep.nivel]||0)+'%;background:'+(colors[rep.nivel]||'var(--txt)')+'"></div></div><div style="display:flex;justify-content:space-between;max-width:280px;margin-top:3px;font-size:9px;color:var(--txt3)"><span>Crítico</span><span>Excelente</span></div></div></div>'+
+    (atraso!=null&&atraso>3
+      ? '<div class="warn-banner">⚠ <div>Los datos de reputación son del <strong>'+rep.fecha+'</strong> ('+atraso+' días atrás). La sincronización de reputación quedó atrasada: mientras tanto, lo que ves es la última foto que trajo ML.</div></div>'
+      : '')+
+
+    '<div class="panel" style="margin-bottom:10px"><div style="padding:14px 18px;display:flex;gap:28px;flex-wrap:wrap;align-items:center">'+
+      '<div><div style="font-size:20px;font-weight:800;color:'+(colors[rep.nivel]||'var(--txt)')+'">'+(NIVELML[rep.estadoML]||name)+'</div>'+
+      '<div class="rep-meter" style="margin-top:6px"><div class="rep-fill" style="width:'+(pcts[rep.nivel]||0)+'%;background:'+(colors[rep.nivel]||'var(--txt)')+'"></div></div>'+
+      '<div style="font-size:10px;color:var(--txt3);margin-top:3px">Así te ven tus compradores</div></div>'+
+      '<div style="border-left:1px solid var(--border);padding-left:28px">'+
+      '<div style="font-size:12px;font-weight:700;color:var(--txt)">Medimos tus ventas de los últimos 60 días</div>'+
+      '<div style="font-size:24px;font-weight:800;margin-top:4px">'+fmt(base)+'</div>'+
+      '<div style="font-size:10px;color:var(--txt3)">ventas desde el '+((function(){var d=new Date();d.setDate(d.getDate()-60);return d.toISOString().slice(0,10);})())+' hasta hoy</div>'+
+      '</div>'+
+      '<div style="border-left:1px solid var(--border);padding-left:28px">'+
+      '<div style="font-size:10px;color:var(--txt3)">Foto de ML</div>'+
+      '<div style="font-size:13px;font-weight:700">'+(rep.fecha||'—')+'</div>'+
+      '</div>'+
+    '</div></div>'+
+
+    '<div style="font-size:10px;font-weight:700;color:var(--txt2);margin:4px 0 8px;text-transform:uppercase;letter-spacing:.5px">Variables sobre tus ventas</div>'+
+    '<div class="kg" style="align-items:stretch">'+
+      tarjeta('Reclamos', pReclamos, 0.01, Math.round((pReclamos||0)*base))+
+      tarjeta('Mediaciones', null, 0.005, 0, 'ML no expone esta métrica en la API todavía')+
+      tarjeta('Canceladas por vos', pCancel, 0.005, Math.round((pCancel||0)*base))+
+      tarjeta('Envíos con demora', pEnvios, 0.08, Math.round((pEnvios||0)*base))+
+    '</div>'+
+
     '<div class="panel-grid">'+
-    panel('Métricas que afectan la reputación','Solo cancelaciones por el vendedor · con IDs',
-      '<div class="tw"><table class="tbl"><thead><tr><th class="th-l">Métrica</th><th class="th-l">Umbral</th><th class="th-l">Tu valor</th><th class="th-l">Estado</th><th>Cant. afectadas</th><th class="th-l">IDs de ventas</th></tr></thead><tbody>'+
-      repRow2('Reclamos','≤ 2%',rep.reclamos>0?(rep.reclamos*100).toFixed(2)+'%':'0%',!rep.reclamosMalo,nReclamos,[])+
-      repRow2('Cancelaciones (vendedor)','≤ 5%',rep.cancelaciones>0?(rep.cancelaciones*100).toFixed(2)+'%':'0%',!rep.cancelacMalo,nCancelAf,idsCancel)+
-      repRow2('Demoras','≤ 10%',rep.demoras>0?(rep.demoras*100).toFixed(2)+'%':'0%',!rep.demorasMalo,nDemoras,[])+
-      '</tbody></table></div><div style="padding:6px 14px;font-size:10px;color:var(--txt3)">ℹ Solo las cancelaciones iniciadas por el vendedor afectan la reputación. Las canceladas por el comprador NO cuentan.</div>')+
-    panel('Contexto del período','',
-      '<div style="padding:12px 14px"><div style="font-size:11px;color:var(--txt2);margin-bottom:6px">Total ventas período: <strong class="g-txt">'+fmt(m.ventas)+'</strong></div><div style="font-size:11px;color:var(--txt2);margin-bottom:6px">Canceladas totales: <strong class="r-txt">'+cancelDet.length+'</strong></div><div style="font-size:11px;color:var(--txt2)">Canceladas que afectan rep.: <strong class="o-txt">'+cancelAfectan.length+'</strong></div>'+
-      ((!rep.reclamosMalo&&!rep.cancelacMalo&&!rep.demorasMalo)?'<div class="ok-banner" style="margin-top:10px">✓ Cuenta en estado óptimo.</div>':'<div class="warn-banner" style="margin-top:10px">⚠ Hay métricas que afectan tu posicionamiento.</div>')+'</div>')+
-    '</div>';
+      panel('Cómo se calcula','Por qué estos números no coinciden con el filtro de arriba',
+        '<div style="padding:12px 14px;font-size:11px;color:var(--txt2);line-height:1.7">'+
+        'Los porcentajes salen tal cual de Mercado Libre y están medidos sobre <strong>sus últimos 60 días</strong>, no sobre el período que elegiste en el filtro. '+
+        'La cantidad de ventas afectadas se estima aplicando ese porcentaje a tus '+fmt(base)+' ventas de los últimos 60 días, así que puede diferir en algunas unidades de lo que muestra el panel de ML.<br><br>'+
+        '<strong>Canceladas por vos</strong> cuenta solo las que cancelaste vos. Las que cancela el comprador no afectan la reputación, por eso el número es mucho más bajo que el total de canceladas del período.'+
+        '</div>')+
+      panel('Canceladas del período filtrado','Todas, incluidas las del comprador',
+        '<div style="padding:12px 14px">'+
+        '<div style="font-size:11px;color:var(--txt2);margin-bottom:6px">Ventas del período: <strong class="g-txt">'+fmt(D.metricas.ventas)+'</strong></div>'+
+        '<div style="font-size:11px;color:var(--txt2);margin-bottom:6px">Canceladas totales: <strong class="r-txt">'+fmt((D.canceladasDetalle||[]).length)+'</strong></div>'+
+        '<div style="font-size:11px;color:var(--txt2)">Sobre ventas del período: <strong>'+((rep.cancelPeriodo||0)*100).toFixed(2).replace('.',',')+'%</strong></div>'+
+        '<div style="font-size:10px;color:var(--txt3);margin-top:8px">Este número no es el que mira ML para la reputación. El detalle está en la solapa Canceladas &amp; Devueltas.</div>'+
+        ((!rep.reclamosMalo&&!rep.cancelacMalo&&!rep.demorasMalo)
+          ? '<div class="ok-banner" style="margin-top:10px">✓ Las tres métricas de ML están por debajo del límite.</div>'
+          : '<div class="warn-banner" style="margin-top:10px">⚠ Hay métricas por encima del límite de ML.</div>')+
+        '</div>')+
+    '</div>'+
+
+    '<div style="font-size:10px;color:var(--txt3);margin-top:4px">Fuente: <code>reputacion_snapshot</code> (lo que informa ML) y <code>ordenes</code> en BigQuery. '+
+    'Panel de ML: <a href="https://www.mercadolibre.com.ar/reputacion/ventas" target="_blank" style="color:var(--b)">reputacion/ventas</a></div>';
 }
 function repRow2(label,limite,valor,ok,afectadas,ids){
   var idsStr=ids&&ids.length>0?ids.map(function(id){return '<span class="mono" style="font-size:9px;background:var(--bg3);padding:1px 4px;border-radius:3px;margin:1px;display:inline-block">'+id+'</span>';}).join(''):'<span style="color:var(--txt3);font-size:10px">—</span>';
