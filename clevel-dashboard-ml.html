@@ -793,7 +793,7 @@ async function loadSecondary(nav) {
     costos:      async () => { var r=await fetch(WORKER+'/costos');    costosData=await r.json();
       try { facturacionPeriodosData = await sbAll('/facturacion_periodos', 'select=period_key,cargos_total,percepciones_total,total_facturado'); } catch(e) { facturacionPeriodosData = []; } },
     mercado:     async () => { mercadoData = await loadMercadoBQ(); },
-    facturacion: async () => { var r=await fetch(WORKER+'/facturacion'); facturacionData=await r.json(); },
+    facturacion: async () => { facturacionData = await loadFacturacionBQ(); },
     full:        async () => { fullData = await loadFullBQ(); },
   };
   if (map[nav]) {
@@ -2198,22 +2198,127 @@ function rCostos() {
 }
 
 // FACTURACIÓN (cambio 12)
+async function loadFacturacionBQ(){
+  var sql =
+    "WITH o AS (SELECT FORMAT_DATE('%Y-%m', od.fecha) mes, COUNT(DISTINCT od.id) ordenes,"+
+    " SUM(oi.cantidad) unidades, SUM(oi.precio_unitario*oi.cantidad) bruto, SUM(IFNULL(oi.comision,0)) comisiones"+
+    " FROM `"+DS+".orden_items` oi JOIN `"+DS+".ordenes` od ON od.id=oi.orden_id"+
+    " WHERE od.fecha >= DATE_SUB(CURRENT_DATE(), INTERVAL 18 MONTH)"+
+    " AND LOWER(IFNULL(od.estado,'')) NOT IN ('cancelled','canceled','cancelada') GROUP BY 1),"+
+    " e AS (SELECT FORMAT_DATE('%Y-%m', od.fecha) mes, SUM(p.ce) envios FROM"+
+    " (SELECT orden_id, MAX(costo_envio) ce FROM `"+DS+".orden_pagos` GROUP BY orden_id) p"+
+    " JOIN `"+DS+".ordenes` od ON od.id=p.orden_id"+
+    " WHERE od.fecha >= DATE_SUB(CURRENT_DATE(), INTERVAL 18 MONTH) GROUP BY 1),"+
+    " a AS (SELECT FORMAT_DATE('%Y-%m', fecha) mes, SUM(inversion) ads FROM `"+DS+".ads_campanias_diario` GROUP BY 1)"+
+    " SELECT o.mes, o.ordenes, o.unidades, ROUND(o.bruto) bruto, ROUND(o.comisiones) comisiones,"+
+    " ROUND(IFNULL(e.envios,0)) envios, ROUND(IFNULL(a.ads,0)) ads"+
+    " FROM o LEFT JOIN e USING(mes) LEFT JOIN a USING(mes) ORDER BY o.mes DESC";
+  var meses = await bqRun(sql, null);
+  var docs = [];
+  try {
+    docs = await bqRun("SELECT periodo, CAST(ROUND(total) AS STRING) total FROM `"+DS+
+      ".facturacion_periodos` WHERE periodo <> '9999-12-31' AND total IS NOT NULL ORDER BY periodo DESC LIMIT 18", null);
+  } catch(e) {}
+  return { meses: meses, docs: docs };
+}
+
+var MESNOM=['ene','feb','mar','abr','may','jun','jul','ago','sep','oct','nov','dic'];
+function _mesNom(m){
+  var p=String(m||'').split('-');
+  return p.length===2 ? (MESNOM[parseInt(p[1],10)-1]||p[1])+' '+p[0] : (m||'—');
+}
+
 function rFacturacion() {
   if(!facturacionData){document.getElementById('page').innerHTML='<div class="loading-page"><div class="spinner"></div></div>';return;}
-  var d=facturacionData;
-  var facturas=Array.isArray(d)?d:d.results||d.invoices||[];
-  if(!facturas.length){
-    document.getElementById('page').innerHTML='<div class="empty">Sin facturas disponibles. Es posible que el endpoint de facturación de ML requiera permisos adicionales.</div>';
-    return;
-  }
-  var rows=facturas.map(function(f,i){
-    var estado=f.status||f.state||'—';
-    var cls=estado==='paid'||estado==='pagado'?'g':'estado'==='pending'?'y':'n';
-    return '<tr><td>'+(i+1)+'</td><td class="td-l"><span class="mono">'+(f.id||'—')+'</span></td><td class="td-l">'+(f.period||f.date||'—')+'</td><td>'+pill(estado,cls)+'</td><td class="g-txt">'+fmtM(f.total||f.amount||0)+'</td><td class="r-txt">'+fmtM(f.costs||0)+'</td><td class="b-txt">'+fmtM(f.net||0)+'</td></tr>';
+  var ms=(facturacionData.meses||[]).map(function(r){
+    var bruto=parseFloat(r.bruto)||0, com=parseFloat(r.comisiones)||0,
+        env=parseFloat(r.envios)||0, ads=parseFloat(r.ads)||0;
+    var cargos=com+env+ads;
+    return { mes:r.mes, ordenes:parseInt(r.ordenes)||0, unidades:parseInt(r.unidades)||0,
+      bruto:bruto, com:com, env:env, ads:ads, cargos:cargos,
+      neto:bruto-cargos, pct:bruto?cargos/bruto*100:0,
+      pcom:bruto?com/bruto*100:0, penv:bruto?env/bruto*100:0, pads:bruto?ads/bruto*100:0 };
+  });
+  if(!ms.length){document.getElementById('page').innerHTML='<div class="empty">Sin datos de facturación</div>';return;}
+
+  var u=ms[0], ant=ms[1];
+  var delta=function(a,b){ if(!b) return null; return (a-b)/b*100; };
+  var dTxt=function(x,invertir){
+    if(x===null||!isFinite(x)) return null;
+    var bueno = invertir ? x<0 : x>0;
+    return { t:(x>0?'+':'')+x.toFixed(1).replace('.',',')+'% vs '+_mesNom(ant.mes), c:bueno?'up':'dn' };
+  };
+  var pctTxt=function(x){ return x.toFixed(1).replace('.',',')+'%'; };
+
+  var filas=ms.map(function(m,i){
+    return '<tr><td class="td-l" style="font-weight:700">'+_mesNom(m.mes)+'</td>'+
+      '<td>'+fmt(m.ordenes)+'</td><td>'+fmt(m.unidades)+'</td>'+
+      '<td class="g-txt" style="font-weight:700">'+fmtM(m.bruto)+'</td>'+
+      '<td>'+fmtM(m.com)+' <span style="color:var(--txt3);font-size:10px">'+pctTxt(m.pcom)+'</span></td>'+
+      '<td>'+fmtM(m.env)+' <span style="color:var(--txt3);font-size:10px">'+pctTxt(m.penv)+'</span></td>'+
+      '<td>'+(m.ads?fmtM(m.ads)+' <span style="color:var(--txt3);font-size:10px">'+pctTxt(m.pads)+'</span>':'<span style="color:var(--txt3)">—</span>')+'</td>'+
+      '<td class="r-txt" style="font-weight:700">'+fmtM(m.cargos)+'</td>'+
+      '<td style="font-weight:700" class="'+(m.pct>25?'r-txt':m.pct>20?'o-txt':'y-txt')+'">'+pctTxt(m.pct)+'</td>'+
+      '<td class="b-txt" style="font-weight:700">'+fmtM(m.neto)+'</td></tr>';
   }).join('');
+
+  var tot=ms.reduce(function(a,m){
+    a.bruto+=m.bruto;a.com+=m.com;a.env+=m.env;a.ads+=m.ads;a.cargos+=m.cargos;a.neto+=m.neto;
+    a.ordenes+=m.ordenes;a.unidades+=m.unidades;return a;},
+    {bruto:0,com:0,env:0,ads:0,cargos:0,neto:0,ordenes:0,unidades:0});
+  var pctTot=tot.bruto?tot.cargos/tot.bruto*100:0;
+
+  var docRows=(facturacionData.docs||[]).map(function(d,i){
+    return '<tr><td>'+(i+1)+'</td><td class="td-l"><span class="mono">'+d.periodo+'</span></td>'+
+           '<td class="g-txt" style="font-weight:700">'+fmtM(parseFloat(d.total)||0)+'</td></tr>';
+  }).join('');
+
+  var orden=ms.slice().reverse();
   document.getElementById('page').innerHTML=
-    panel('Historial de facturas','Facturas de Mercado Libre',
-      '<div class="tw"><table class="tbl"><thead><tr><th>#</th><th class="th-l">ID</th><th class="th-l">Período</th><th class="th-l">Estado</th><th>Total facturado</th><th>Costos ML</th><th>Neto</th></tr></thead><tbody>'+rows+'</tbody></table></div>');
+    '<div class="kg">'+
+      kc('Ventas brutas · '+_mesNom(u.mes), fmtP(u.bruto), ant?dTxt(delta(u.bruto,ant.bruto)):null, 'gt')+
+      kc('Cargos de ML', fmtP(u.cargos), {t:'comisiones + envíos + publicidad', c:'dn'}, 'rt')+
+      kc('Se lleva ML', pctTxt(u.pct), ant?dTxt(delta(u.pct,ant.pct),true):null, u.pct>25?'rt':'yt')+
+      kc('Queda en la cuenta', fmtP(u.neto), {t:'antes de CMV e impuestos', c:'ne'}, 'yt')+
+    '</div>'+
+
+    panel('Mes a mes','Qué facturaste y qué se llevó Mercado Libre',
+      '<div class="tw"><table class="tbl"><thead><tr><th class="th-l">Mes</th><th>Órdenes</th><th>Unidades</th>'+
+      '<th>Ventas brutas</th><th>Comisiones</th><th>Envíos</th><th>Publicidad</th><th>Total cargos</th><th>% s/ventas</th><th>Neto</th>'+
+      '</tr></thead><tbody>'+filas+'</tbody>'+
+      '<tfoot><tr style="font-weight:700;background:var(--bg2,#f6f7f9)">'+
+      '<td class="td-l">TOTAL '+ms.length+' meses</td><td>'+fmt(tot.ordenes)+'</td><td>'+fmt(tot.unidades)+'</td>'+
+      '<td class="g-txt">'+fmtM(tot.bruto)+'</td><td>'+fmtM(tot.com)+'</td><td>'+fmtM(tot.env)+'</td>'+
+      '<td>'+fmtM(tot.ads)+'</td><td class="r-txt">'+fmtM(tot.cargos)+'</td><td>'+pctTxt(pctTot)+'</td>'+
+      '<td class="b-txt">'+fmtM(tot.neto)+'</td></tr></tfoot></table></div>')+
+
+    panel('Ventas y peso de los cargos','Barras: ventas brutas · Línea: % que se lleva ML',
+      '<div class="chart-wrap h300"><canvas id="ch-fact"></canvas></div>')+
+
+    '<div class="panel-grid">'+
+      panel('Resúmenes de facturación de ML', (facturacionData.docs||[]).length+' períodos sincronizados',
+        docRows?'<div class="tw"><table class="tbl"><thead><tr><th>#</th><th class="th-l">Período de corte</th><th>Total</th></tr></thead><tbody>'+docRows+'</tbody></table></div>'
+        :'<div class="empty">Sin resúmenes sincronizados</div>')+
+      panel('De dónde sale cada número','',
+        '<div style="padding:12px 14px;font-size:11px;color:var(--txt2);line-height:1.7">'+
+        '<strong>Comisiones y envíos</strong> salen de cada orden (<code>orden_items.comision</code> y <code>orden_pagos.costo_envio</code>), '+
+        'así que son el cargo real cobrado, orden por orden, no una estimación.<br><br>'+
+        '<strong>Publicidad</strong> sale de Product Ads y arranca en septiembre, que es hasta donde llega el histórico que trae la API de ML.<br><br>'+
+        '<strong>No están incluidos</strong> el IIBB y las percepciones, ni el almacenamiento de Full: el detalle de factura de ML '+
+        '(<code>facturacion_detalle</code>) viene vacío porque ese endpoint rebota con error 429 por límite de llamadas. '+
+        'Cuando se arregle la sincronización, esos conceptos entran acá.'+
+        '</div>')+
+    '</div>';
+
+  mkChart('ch-fact','bar',orden.map(function(m){return _mesNom(m.mes);}),[
+    { label:'Ventas brutas', data:orden.map(function(m){return Math.round(m.bruto);}),
+      backgroundColor:'rgba(255,230,0,.75)', borderColor:'#c8b400', borderWidth:1, yAxisID:'y', order:2 },
+    { type:'line', label:'% que se lleva ML', data:orden.map(function(m){return +m.pct.toFixed(1);}),
+      borderColor:'#ef4444', backgroundColor:'#ef4444', borderWidth:2, pointRadius:3,
+      yAxisID:'y1', tension:.3, order:1 }
+  ],{ plugins:{legend:{display:true,labels:{color:'#4b5563',font:{size:10},boxWidth:12}}},
+      scales:{ y:{ position:'left', ticks:{ callback:function(v){ return '$'+Math.round(v/1e6)+'M'; } } },
+               y1:{ position:'right', grid:{drawOnChartArea:false}, ticks:{ callback:function(v){ return v+'%'; } } } } });
 }
 
 // STOCK FULL (cambio 11)
