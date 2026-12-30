@@ -114,6 +114,8 @@ input[type=text]:focus,input[type=date]:focus,select:focus{border-color:var(--yd
 .kc.yt{border-top-color:var(--y)}.kc.gt{border-top-color:var(--g)}.kc.rt{border-top-color:var(--r)}.kc.bt{border-top-color:var(--b)}.kc.ot{border-top-color:var(--o)}.kc.pt{border-top-color:var(--p)}
 .kl{font-size:9px;color:var(--txt3);margin-bottom:5px;font-weight:700;text-transform:uppercase;letter-spacing:.06em}
 .kv{font-size:20px;font-weight:800;color:var(--txt);line-height:1.1;letter-spacing:-.03em}
+.kc.full .kv{font-size:17px;letter-spacing:-.04em;white-space:nowrap}
+@media(max-width:480px){.kc.full .kv{font-size:15px}}
 .kv.sm{font-size:15px}
 .ks{font-size:10px;margin-top:3px;font-weight:600;display:flex;align-items:center;gap:2px}
 .up{color:var(--g)}.dn{color:var(--r)}.ne{color:var(--txt3)}
@@ -124,6 +126,7 @@ input[type=text]:focus,input[type=date]:focus,select:focus{border-color:var(--yd
 .panel-grid .panel{margin-bottom:0}
 .panel-grid3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;margin-bottom:10px}
 .panel-grid3 .panel{margin-bottom:0}
+@media(max-width:760px){.panel-grid,.panel-grid3{grid-template-columns:1fr}.kg,.kg5{grid-template-columns:repeat(2,minmax(0,1fr))}}
 .ph{padding:10px 14px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px}
 .pt{font-size:12px;font-weight:700;color:var(--txt)}
 .ps{font-size:10px;color:var(--txt3);margin-top:1px}
@@ -299,7 +302,7 @@ var provinciaData = null;
 var PAGES = {
   resumen:    { title:'Resumen Ejecutivo',       sub:'KPIs · Evolución · Mercado Libre',  tabs:['KPIs','Evolución diaria','Por hora','Por día semana','Visitas por hora'] },
   ventas:     { title:'Evolución de Ventas',     sub:'Facturación y unidades por día',                 tabs:['Gráfico diario','Ranking por variante'] },
-  productos:  { title:'Productos & Stock',       sub:'Catálogo completo con variantes',                tabs:['Productos','Por categoría'] },
+  productos:  { title:'Productos & Stock',       sub:'Catálogo completo con variantes',                tabs:['Productos','Tops','Por categoría'] },
   alertas:    { title:'Alertas de Stock',        sub:'Productos críticos con reposición urgente',      tabs:['Críticos','Stock bajo','Todo el inventario'] },
   envios:     { title:'Envíos',                  sub:'Estado de envíos en tiempo real',               tabs:['Estado general','Demorados','Por Provincia'] },
   horario:    { title:'Análisis Horario',        sub:'Patrones de venta por hora, día y semana',      tabs:['Por hora','Por día de semana','Por semana'] },
@@ -315,35 +318,101 @@ var PAGES = {
 };
 
 // ══════════════════════════════════════════════════════════
-//  DATOS EN VIVO DESDE BIGQUERY (login de Google) — reemplaza a Supabase
-//  Mantiene las firmas sbAll / sbOne / sbRPC; cada endpoint se traduce a SQL.
+//  DATOS EN VIVO DESDE BIGQUERY — dos caminos, elegidos solos:
+//   1) PROXY (Cloud Run con service account): sin login, clave una sola vez.
+//   2) GOOGLE (login del navegador): se usa si el proxy no está disponible.
+//      Ahora el token se renueva solo antes de vencer, así no se corta.
+//  Mantiene las firmas sbAll / sbOne / sbRPC.
 // ══════════════════════════════════════════════════════════
+var BQ_PROXY   = 'https://bq-proxy-427467710870.southamerica-east1.run.app';
 var BQ_CLIENT_ID = '427467710870-he52i1ttkoe4bj39a0hmle8h854rljpq.apps.googleusercontent.com';
 var BQ_PROJECT = 'mercado-libre-ganga';
 var DS = 'mercado-libre-ganga.ganga_home';
-var _bqTok = null, _bqExp = 0;
+
+// ── 1) Proxy ───────────────────────────────────────────────
+var _modo = null;              // 'proxy' | 'google'
+function bqClave(forzar){
+  var p = null;
+  try { p = localStorage.getItem('bq_clave'); } catch(e){}
+  if (forzar || !p){
+    p = window.prompt('Clave del tablero');
+    if (p){ try { localStorage.setItem('bq_clave', p); } catch(e){} }
+  }
+  return p || '';
+}
+async function _hayProxy(){
+  if (!BQ_PROXY) return false;
+  try {
+    var c = new AbortController(), t = setTimeout(function(){ c.abort(); }, 6000);
+    var r = await fetch(BQ_PROXY + '/ping', { signal: c.signal });
+    clearTimeout(t);
+    if (!r.ok) return false;
+    var j = await r.json();
+    return !!(j && j.ok);
+  } catch(e){ return false; }
+}
+async function bqProxy(sql, params){
+  var intentos = 0;
+  while (true){
+    var clave = bqClave(intentos > 0);
+    if (!clave) throw new Error('Hace falta la clave del tablero.');
+    var r = await fetch(BQ_PROXY + '/q', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pass: clave, sql: sql, params: params || null })
+    });
+    var j = await r.json().catch(function(){ return {}; });
+    if (r.status === 401){
+      try { localStorage.removeItem('bq_clave'); } catch(e){}
+      if (intentos++ < 1) continue;
+      throw new Error('Clave incorrecta.');
+    }
+    if (!r.ok || j.error) throw new Error(j.error || ('BigQuery ' + r.status));
+    return j.rows || [];
+  }
+}
+
+// ── 2) Login de Google, con renovación automática ──────────
+var _bqTok = null, _bqExp = 0, _bqPend = null;
 function _gisReady(){ return !!(window.google && google.accounts && google.accounts.oauth2); }
-function bqToken(){
-  return new Promise(function(res, rej){
-    if (_bqTok && Date.now() < _bqExp - 60000) return res(_bqTok);
+function bqToken(forzar){
+  if (!forzar && _bqTok && Date.now() < _bqExp - 300000) return Promise.resolve(_bqTok);
+  if (_bqPend) return _bqPend;
+  _bqPend = new Promise(function(res, rej){
     if (!_gisReady()) return rej(new Error('No cargó Google Identity (revisá la conexión).'));
     try {
       var tc = google.accounts.oauth2.initTokenClient({
         client_id: BQ_CLIENT_ID,
         scope: 'https://www.googleapis.com/auth/bigquery',
-        callback: function(r){ if (r && r.access_token){ _bqTok = r.access_token; _bqExp = Date.now() + ((r.expires_in||3600)*1000); res(_bqTok); } else rej(new Error('No se obtuvo el token.')); },
-        error_callback: function(e){ rej(new Error((e && (e.type||e.message)) || 'Login cancelado')); }
+        callback: function(r){
+          if (r && r.access_token){
+            _bqTok = r.access_token;
+            _bqExp = Date.now() + ((r.expires_in || 3600) * 1000);
+            res(_bqTok);
+          } else rej(new Error('No se obtuvo el token.'));
+        },
+        error_callback: function(e){ rej(new Error((e && (e.type || e.message)) || 'Login cancelado')); }
       });
       tc.requestAccessToken({ prompt: '' });
     } catch(e){ rej(e); }
   });
+  _bqPend.catch(function(){}).then(function(){ _bqPend = null; });
+  return _bqPend;
 }
-async function bqRun(sql, params){
-  var tok = await bqToken();
+// Renueva el token en segundo plano antes de que venza.
+setInterval(function(){
+  if (_modo === 'google' && _bqTok && Date.now() > _bqExp - 600000){
+    bqToken(true).catch(function(){});
+  }
+}, 120000);
+
+async function bqGoogle(sql, params, reintento){
+  var tok = await bqToken(false);
   var body = { query: sql, useLegacySql: false, timeoutMs: 60000 };
   if (params){ body.parameterMode = 'NAMED'; body.queryParameters = Object.keys(params).map(function(k){ return { name:k, parameterType:{type:'STRING'}, parameterValue:{value:String(params[k])} }; }); }
   var r = await fetch('https://bigquery.googleapis.com/bigquery/v2/projects/'+BQ_PROJECT+'/queries', { method:'POST', headers:{ Authorization:'Bearer '+tok, 'Content-Type':'application/json' }, body: JSON.stringify(body) });
   var j = await r.json();
+  if (r.status === 401 && !reintento){ _bqTok = null; return bqGoogle(sql, params, true); }
   if (!r.ok) throw new Error((j.error && j.error.message) || ('BigQuery '+r.status));
   var fields = (j.schema && j.schema.fields) || [], rows = j.rows || [];
   var jobId = j.jobReference && j.jobReference.jobId, loc = (j.jobReference && j.jobReference.location) || '', pageTok = j.pageToken, guard = 0;
@@ -357,6 +426,18 @@ async function bqRun(sql, params){
   }
   var names = fields.map(function(f){ return f.name; });
   return rows.map(function(row){ var o = {}; (row.f||[]).forEach(function(c,i){ o[names[i]] = c.v; }); return o; });
+}
+
+async function bqRun(sql, params){
+  if (_modo === null) _modo = (await _hayProxy()) ? 'proxy' : 'google';
+  if (_modo === 'proxy'){
+    try { return await bqProxy(sql, params); }
+    catch(e){
+      if (/clave/i.test(e.message || '')) throw e;
+      _modo = 'google';                     // el proxy se cayó: seguimos con Google
+    }
+  }
+  return bqGoogle(sql, params, false);
 }
 function _bounds(qs){ qs = qs || ''; var g = /fecha=gte\.([0-9-]+)/.exec(qs), l = /fecha=lte\.([0-9-]+)/.exec(qs); return { desde: (g?g[1]:'2000-01-01'), hasta: (l?l[1]:'2999-12-31') }; }
 
@@ -676,7 +757,10 @@ async function loadEnvios() {
 
 async function loadSecondary(nav) {
   var map = {
-    marketing:   async () => { var r=await fetch(WORKER+'/marketing'); marketingData=await r.json(); },
+    marketing:   async () => { var base={};
+      try { var r=await fetch(WORKER+'/marketing'); base=await r.json(); } catch(e) { base={}; }
+      try { base.bq=await loadAdsBQ(); } catch(e) { base.bqError=(e&&e.message)||String(e); }
+      marketingData=base; },
     costos:      async () => { var r=await fetch(WORKER+'/costos');    costosData=await r.json();
       try { facturacionPeriodosData = await sbAll('/facturacion_periodos', 'select=period_key,cargos_total,percepciones_total,total_facturado'); } catch(e) { facturacionPeriodosData = []; } },
     mercado:     async () => { var r=await fetch(WORKER+'/mercado');   mercadoData=await r.json(); },
@@ -702,10 +786,14 @@ function setConn(s,t) {
   document.getElementById('conn-txt').textContent=t;
 }
 function showErr(msg) {
-  var auth = /token|google|popup|identity|login|cancel/i.test(msg||'');
-  var titulo = auth ? 'Conectá tu cuenta de Google para ver los datos en vivo' : (msg||'Error');
-  var detalle = auth ? '<br><span style="font-weight:400">Iniciá sesión con <b>lucas.barranco@gangahome.com.ar</b> (tiene acceso a BigQuery).</span>' : '';
-  document.getElementById('page').innerHTML='<div style="padding:20px;max-width:480px;margin:0 auto"><div class="warn-banner">⚠️ <div><strong>'+titulo+'</strong>'+detalle+'<br><br><button onclick="loadData()" class="tbtn primary">'+(auth?'Conectar con Google':'↻ Reintentar')+'</button></div></div></div>';
+  var clave = /clave/i.test(msg||'');
+  var auth = clave || /token|google|popup|identity|login|cancel/i.test(msg||'');
+  var titulo = clave ? 'Escribí la clave del tablero para ver los datos en vivo'
+             : auth ? 'Conectá tu cuenta de Google para ver los datos en vivo'
+             : (msg||'Error');
+  var detalle = clave ? '<br><span style="font-weight:400">Se pide una sola vez por dispositivo y queda guardada.</span>'
+              : auth ? '<br><span style="font-weight:400">Iniciá sesión con <b>lucas.barranco@gangahome.com.ar</b> (tiene acceso a BigQuery).</span>' : '';
+  document.getElementById('page').innerHTML='<div style="padding:20px;max-width:480px;margin:0 auto"><div class="warn-banner">⚠️ <div><strong>'+titulo+'</strong>'+detalle+'<br><br><button onclick="loadData()" class="tbtn primary">'+(clave?'Escribir la clave':auth?'Conectar con Google':'↻ Reintentar')+'</button></div></div></div>';
 }
 
 // CATEGORÍAS
@@ -814,7 +902,7 @@ function renderPage() {
   var map={
     resumen:[rResumen,rEvolDia,rEvolHora,rEvolSemana,rVisitasHora],
     ventas:[rVentasDia,rVentasVariante],
-    productos:[rProductos,rPorCat],
+    productos:[rProductos,rTops,rPorCat],
     alertas:[rCriticos,rBajo,rInventario],
     envios:[rEnvios,rDemorados,rProvincia],
     horario:[rPorHora,rPorDiaSemana,rPorSemana],
@@ -887,7 +975,7 @@ function rResumen() {
   var html=
     (isFilt?'<div class="info-banner">📊 Mostrando <strong>'+FILTERED.length+' de '+ALL.length+'</strong> productos. Métricas globales corresponden al período completo.</div>':'')+
     '<div class="'+(m.conversion>0?'kg5':'kg')+'">'+
-    kc('Ventas brutas',fmtM(m.facturacion),{t:D.muestreo,c:'ne'},'yt')+
+    kc('Ventas brutas',fmtP(m.facturacion),{t:D.muestreo,c:'ne'},'yt full')+
     kc('Tasa de recompra',D.tasaRecompra>0?(D.tasaRecompra*100).toFixed(1)+'%':'—',{t:(D.repurchaseBuyers||0)+' de '+(D.totalBuyers||0)+' compradores volvieron',c:D.tasaRecompra>0.15?'up':'ne'},D.tasaRecompra>0.15?'gt':'')+
     kc('Unidades vendidas',fmt(m.unidades),null,'yt')+
     kc('Cantidad de ventas',fmt(m.ventas),null,'')+
@@ -1101,6 +1189,113 @@ function rPorCat() {
   mkChart('ch-cat','doughnut',sorted.map(function(c){return c.nombre;}),
     [{data:sorted.map(function(c){return c.facturacion;}),backgroundColor:['#ffe600','#c8b400','#fbbf24','#f59e0b','#d97706','#b45309','#78350f','#fde68a','#fef3c7','#fffbeb','#e5e7eb'],borderWidth:2,borderColor:'var(--bg)'}],
     {plugins:{legend:{display:true,position:'right',labels:{color:'#4b5563',font:{size:9},boxWidth:10}}},scales:{x:{display:false},y:{display:false}}});
+}
+
+// ══════════════════════════════════════════════════════════
+//  TOPS — rankings de productos y stock
+// ══════════════════════════════════════════════════════════
+var _valStock = function(it){ return (it.stock||0) * (it.precio||0); };
+
+function _tTop(data, cols, vacio){
+  if(!data.length) return '<div class="empty">'+(vacio||'Sin datos')+'</div>';
+  var th = '<tr><th style="width:26px">#</th><th class="th-l" style="min-width:170px">Producto</th>'+
+           cols.map(function(c){ return '<th>'+c.h+'</th>'; }).join('')+'</tr>';
+  var rows = data.map(function(it,i){
+    var nom = it.permalink
+      ? '<a href="'+it.permalink+'" target="_blank" rel="noopener" style="color:inherit;text-decoration:none">'+cleanT(it.titulo)+'</a>'
+      : cleanT(it.titulo);
+    return '<tr><td>'+(i+1)+'</td>'+
+      '<td class="td-l"><div class="pname">'+nom+'</div><div class="mono" style="font-size:9px;color:var(--txt3)">'+it.sku+'</div></td>'+
+      cols.map(function(c){
+        return '<td class="'+(c.cls||'')+'" style="font-size:11px;font-weight:700;white-space:nowrap">'+c.v(it)+'</td>';
+      }).join('')+'</tr>';
+  }).join('');
+  return '<div class="tw"><table class="tbl"><thead>'+th+'</thead><tbody>'+rows+'</tbody></table></div>';
+}
+
+function rTops(){
+  var N = 10;
+  var d = FILTERED.slice();
+  var conStock = d.filter(function(it){ return (it.stock||0) > 0; });
+  var sinVenta = conStock.filter(function(it){ return (it.unidsPeriodo||0) === 0; });
+  var stockTot = d.reduce(function(s,it){ return s+(it.stock||0); }, 0);
+  var valTot   = d.reduce(function(s,it){ return s+_valStock(it); }, 0);
+  var sinStock = d.filter(function(it){ return (it.stock||0) === 0; }).length;
+
+  var byDesc = function(f){ return d.slice().sort(function(a,b){ return f(b)-f(a); }).slice(0,N); };
+
+  var masStock   = byDesc(function(it){ return it.stock||0; });
+  var masCapital = byDesc(_valStock);
+  var masVend    = byDesc(function(it){ return it.unidsPeriodo||0; });
+  var masFact    = byDesc(function(it){ return it.revenue||0; });
+
+  var menosVend = conStock.slice().sort(function(a,b){
+    var u = (a.unidsPeriodo||0)-(b.unidsPeriodo||0);
+    return u !== 0 ? u : _valStock(b)-_valStock(a);
+  }).slice(0,N);
+
+  var muerto = sinVenta.slice().sort(function(a,b){ return _valStock(b)-_valStock(a); }).slice(0,N);
+
+  var quiebre = d.filter(function(it){ return (it.promDiario||0) > 0 && (it.stock||0) > 0 && it.diasStock < 9999; })
+                 .sort(function(a,b){ return a.diasStock-b.diasStock; }).slice(0,N);
+
+  var acel = d.filter(function(it){ return (it.uds7||0) >= 3 && (it.promDiario||0) > 0; })
+              .map(function(it){ var o = Object.assign({},it); o._x = ((it.uds7||0)/7)/it.promDiario; return o; })
+              .filter(function(it){ return it._x > 1; })
+              .sort(function(a,b){ return b._x-a._x; }).slice(0,N);
+
+  // Columnas reutilizables
+  var cStock = { h:'Stock',     v:function(it){ return fmt(it.stock||0); },        cls:'' };
+  var cValor = { h:'Valor',     v:function(it){ return fmtM(_valStock(it)); },     cls:'g-txt' };
+  var cUds   = { h:'Vendidas',  v:function(it){ return fmt(it.unidsPeriodo||0); }, cls:'b-txt' };
+  var cUds7  = { h:'Uds. 7d',   v:function(it){ return fmt(it.uds7||0); },         cls:'b-txt' };
+  var cFact  = { h:'Facturac.', v:function(it){ return fmtM(it.revenue||0); },     cls:'g-txt' };
+  var cRitmo = { h:'Ritmo',     v:function(it){ return '<span class="mono">'+(it.promDiario||0).toFixed(2)+'/d</span>'; }, cls:'' };
+  var cDias  = { h:'Cobertura', v:function(it){
+      var x = it.diasStock;
+      if(x >= 9999) return '—';
+      var c = x < 7 ? 'r-txt' : x < 14 ? 'o-txt' : x < 30 ? 'y-txt' : 'g-txt';
+      return '<span class="'+c+'">'+x+'d</span>';
+    }, cls:'' };
+
+  document.getElementById('page').innerHTML =
+    '<div class="kg">'+
+      kc('Unidades en stock', fmt(stockTot), {t:fmt(d.length)+' publicaciones', c:'ne'}, 'yt')+
+      kc('Valor del stock', fmtM(valTot), {t:'a precio de venta', c:'ne'}, 'gt')+
+      kc('Sin ventas en el período', fmt(sinVenta.length), {t:'con stock disponible', c:sinVenta.length?'dn':'up'}, sinVenta.length?'rt':'gt')+
+      kc('Sin stock', fmt(sinStock), {t:'publicaciones en 0', c:sinStock?'dn':'up'}, sinStock?'rt':'gt')+
+    '</div>'+
+
+    '<div class="panel-grid">'+
+      panel('A · Más stock', 'Top '+N+' por unidades disponibles',
+        _tTop(masStock, [cStock, cValor, cUds, cDias]))+
+      panel('Más capital inmovilizado', 'Top '+N+' por valor de stock',
+        _tTop(masCapital, [cValor, cStock, cUds, cDias]))+
+    '</div>'+
+
+    '<div class="panel-grid">'+
+      panel('B · Más vendidos', 'Top '+N+' por unidades del período',
+        _tTop(masVend, [cUds, cFact, cStock, cDias]))+
+      panel('Más facturación', 'Top '+N+' por plata generada',
+        _tTop(masFact, [cFact, cUds, cStock, cDias]))+
+    '</div>'+
+
+    '<div class="panel-grid">'+
+      panel('C · Menos vendidos', 'Top '+N+' con stock disponible · a igual venta, primero el que más plata tiene parada',
+        _tTop(menosVend, [cUds, cStock, cValor, cRitmo], 'Sin productos con stock'))+
+      panel('Stock muerto', 'Cero ventas en el período, ordenado por plata parada',
+        _tTop(muerto, [cValor, cStock, cUds7], '✓ Todo el catálogo con stock vendió algo'))+
+    '</div>'+
+
+    '<div class="panel-grid">'+
+      panel('Quiebre inminente', 'Menos días de cobertura al ritmo actual',
+        _tTop(quiebre, [cDias, cStock, cRitmo, cUds7], 'Sin productos con ritmo de venta'))+
+      panel('En aceleración', 'Ritmo de los últimos 7 días contra el promedio del período',
+        _tTop(acel, [
+          { h:'Aceleración', v:function(it){ return '<span class="g-txt">×'+it._x.toFixed(1)+'</span>'; } },
+          cUds7, cStock, cDias
+        ], 'Sin productos acelerando'))+
+    '</div>';
 }
 
 // ALERTAS (cambio 3: agregar ventas 7d y 30d)
@@ -1532,52 +1727,115 @@ function rEjecutivo() {
 
 
 
-// MARKETING (cambio 6 y 7)
+// MARKETING — Ads reales desde BigQuery (v_kpi_ads) + seguidores del Worker
+async function loadAdsBQ(){
+  var desde=document.getElementById('f-desde').value||'2000-01-01';
+  var hasta=document.getElementById('f-hasta').value||'2999-12-31';
+  var p={desde:desde,hasta:hasta}, T='`'+DS+'.v_kpi_ads`';
+  var serie=await bqRun("SELECT CAST(fecha AS STRING) fecha,SUM(inversion) inversion,SUM(ingresos) ingresos,SUM(clics) clics,SUM(impresiones) impresiones,SUM(ventas) ventas,SUM(ingresos_directos) directos,SUM(ingresos_indirectos) indirectos,SUM(ingresos_organicos) organicos FROM "+T+" WHERE fecha BETWEEN DATE(@desde) AND DATE(@hasta) GROUP BY fecha ORDER BY fecha",p);
+  var camp=await bqRun("SELECT campania,ANY_VALUE(estado) estado,ANY_VALUE(estrategia) estrategia,MAX(presupuesto) presupuesto,SUM(inversion) inversion,SUM(ingresos) ingresos,SUM(clics) clics,SUM(impresiones) impresiones,SUM(ventas) ventas FROM "+T+" WHERE fecha BETWEEN DATE(@desde) AND DATE(@hasta) GROUP BY campania ORDER BY inversion DESC",p);
+  var cob=await bqRun("SELECT CAST(MIN(fecha) AS STRING) pri,CAST(MAX(fecha) AS STRING) ult FROM "+T,null);
+  return {serie:serie,camp:camp,cob:(cob&&cob[0])||{},desde:desde,hasta:hasta};
+}
+function _adsBar(lbl,val,tot,col){
+  var pct=tot>0?Math.round(val/tot*100):0;
+  return '<div style="margin-bottom:10px"><div style="display:flex;justify-content:space-between;font-size:11px;margin-bottom:3px">'+
+    '<span style="color:var(--txt2)">'+lbl+'</span>'+
+    '<span style="font-weight:700">'+fmtM(val)+' <span style="color:var(--txt3);font-weight:400">('+pct+'%)</span></span></div>'+
+    '<div class="btrk" style="height:8px;border-radius:4px"><div class="bfil" style="width:'+pct+'%;height:8px;border-radius:4px;background:'+col+'"></div></div></div>';
+}
+function _adsTot(rows){
+  var t={inversion:0,ingresos:0,clics:0,impresiones:0,ventas:0,directos:0,indirectos:0,organicos:0};
+  (rows||[]).forEach(function(r){
+    t.inversion+=parseFloat(r.inversion)||0; t.ingresos+=parseFloat(r.ingresos)||0;
+    t.clics+=parseFloat(r.clics)||0; t.impresiones+=parseFloat(r.impresiones)||0;
+    t.ventas+=parseFloat(r.ventas)||0;
+    t.directos+=parseFloat(r.directos)||0; t.indirectos+=parseFloat(r.indirectos)||0;
+    t.organicos+=parseFloat(r.organicos)||0;
+  });
+  t.roas=t.inversion>0?t.ingresos/t.inversion:0;
+  t.acos=t.ingresos>0?t.inversion/t.ingresos*100:0;
+  t.ctr=t.impresiones>0?t.clics/t.impresiones*100:0;
+  t.cpc=t.clics>0?t.inversion/t.clics:0;
+  return t;
+}
+function _adsAviso(d){
+  if(d.bqError) return '<div class="info-banner">⚠ No se pudieron leer los datos de Ads desde BigQuery: '+d.bqError+'</div>';
+  var bq=d.bq||{}, cob=bq.cob||{};
+  if(!cob.ult) return '<div class="info-banner">⚠ La tabla <code>v_kpi_ads</code> de BigQuery no tiene datos cargados.</div>';
+  if(bq.hasta && cob.ult < bq.hasta) return '<div class="info-banner">⚠ Los datos de Ads llegan hasta el <strong>'+cob.ult+'</strong> y el período elegido termina el '+bq.hasta+'. Lo posterior a esa fecha todavía no está en el warehouse.</div>';
+  return '';
+}
 function rMarketing() {
   if(!marketingData){document.getElementById('page').innerHTML='<div class="loading-page"><div class="spinner"></div></div>';return;}
-  var d=marketingData;
-  var ads=d.ads||{};
-  var hasAds=ads&&!ads.error&&!ads.message;
-
+  var d=marketingData, bq=d.bq||{}, rows=bq.serie||[], t=_adsTot(rows);
+  var lbl=rows.map(function(r){return String(r.fecha).slice(5);});
   document.getElementById('page').innerHTML=
     '<div class="kg">'+
-    kc('Seguidores de Mi Página',fmt(d.seguidores||0),{t:'@'+d.nickname,c:'ne'},'bt')+
-    kc('Inversión en ads (30d)',hasAds&&ads.total_spend?fmtM(ads.total_spend):'—',null,'ot')+
-    kc('Ingresos por ads (30d)',hasAds&&ads.total_sales?fmtM(ads.total_sales):'—',null,'gt')+
-    kc('ROAS',hasAds&&ads.roas?ads.roas.toFixed(2)+'x':hasAds&&ads.total_spend&&ads.total_sales?(ads.total_sales/ads.total_spend).toFixed(2)+'x':'—',{t:'retorno sobre inversión',c:'ne'},'')+
+    kc('Inversión en Ads',t.inversion?fmtM(t.inversion):'—',{t:'período elegido',c:'ne'},'ot')+
+    kc('Ingresos por Ads',t.ingresos?fmtM(t.ingresos):'—',{t:fmt(t.ventas)+' ventas atribuidas',c:'ne'},'gt')+
+    kc('ROAS',t.roas?t.roas.toFixed(2)+'x':'—',{t:'retorno sobre inversión',c:t.roas>=4?'up':'dn'},'')+
+    kc('ACOS',t.acos?t.acos.toFixed(2)+'%':'—',{t:'inversión / ingresos',c:(t.acos&&t.acos<=20)?'up':'dn'},'bt')+
     '</div>'+
-    (!hasAds?
-      '<div class="info-banner">📊 Los datos de publicidad de ML Ads requieren acceso especial al API de Advertising. Los valores de inversión e ingresos se calculan aproximadamente desde tus métricas de ventas. Para acceso completo contactá a tu ejecutivo de ML.</div>':'')+
+    _adsAviso(d)+
+    '<div class="kg3">'+
+    kc('Clics',fmt(t.clics),{t:'CTR '+t.ctr.toFixed(2)+'%',c:'ne'},'')+
+    kc('Impresiones',fmt(t.impresiones),null,'')+
+    kc('CPC promedio',t.cpc?fmtP(t.cpc):'—',null,'')+
+    '</div>'+
+    panel('Inversión vs ingresos por día','Product Ads · '+(bq.desde||'')+' → '+(bq.hasta||''),
+      rows.length?'<div class="chart-wrap h300"><canvas id="ch-ads-dia"></canvas></div>':'<div class="empty">Sin datos de Ads en el período elegido</div>')+
     '<div class="panel-grid">'+
-    panel('Publicidad · Product Ads','Últimos 30 días',
+    panel('Origen de tus ventas','Publicidad vs orgánicas',
       '<div style="padding:12px 14px">'+
-      (hasAds&&ads.product_ads?
-        '<div style="font-size:11px;color:var(--txt2);margin-bottom:5px">Inversión: <strong style="color:var(--txt)">'+fmtM(ads.product_ads.spend||0)+'</strong></div>'+
-        '<div style="font-size:11px;color:var(--txt2);margin-bottom:5px">Ingresos: <strong class="g-txt">'+fmtM(ads.product_ads.sales||0)+'</strong></div>'+
-        '<div style="font-size:11px;color:var(--txt2);margin-bottom:5px">Clics: <strong>'+fmt(ads.product_ads.clicks||0)+'</strong></div>'+
-        '<div style="font-size:11px;color:var(--txt2)">Impresiones: <strong>'+fmt(ads.product_ads.impressions||0)+'</strong></div>':
-        '<div style="color:var(--txt3);font-size:11px;margin-bottom:8px">Sin datos directos de Product Ads API.</div>'+
-        '<div style="font-size:10px;color:var(--txt3)">Para ver tus campañas entrá a:<br><a href="https://ads.mercadolibre.com.ar/hub/summary" target="_blank" style="color:var(--b)">ads.mercadolibre.com.ar/hub/summary</a></div>')+
+      ((t.ingresos+t.organicos)>0?
+        _adsBar('Por publicidad',t.ingresos,t.ingresos+t.organicos,'#ef4444')+
+        _adsBar('Orgánicas',t.organicos,t.ingresos+t.organicos,'#10b981'):
+        '<div class="empty">Sin datos en el período</div>')+
       '</div>')+
-    panel('Brand Ads','Últimos 30 días',
+    panel('Venta directa e indirecta','Ingresos atribuidos a Ads',
       '<div style="padding:12px 14px">'+
-      (hasAds&&ads.brand_ads?
-        '<div style="font-size:11px;color:var(--txt2);margin-bottom:5px">Inversión: <strong>'+fmtM(ads.brand_ads.spend||0)+'</strong></div>'+
-        '<div style="font-size:11px;color:var(--txt2)">Ingresos: <strong class="g-txt">'+fmtM(ads.brand_ads.sales||0)+'</strong></div>':
-        '<div style="color:var(--txt3);font-size:11px">Sin datos de Brand Ads.</div>')+
+      ((t.directos+t.indirectos)>0?
+        _adsBar('Directa (el mismo producto)',t.directos,t.directos+t.indirectos,'#3b82f6')+
+        _adsBar('Indirecta (otro producto)',t.indirectos,t.directos+t.indirectos,'#a855f7'):
+        '<div class="empty">Sin datos en el período</div>')+
       '</div>')+
     '</div>'+
-    panel('Campañas activas','',
-      d.campanas&&d.campanas.length>0?
-        '<div class="tw"><table class="tbl"><thead><tr><th>#</th><th class="th-l">Campaña</th><th class="th-l">Estado</th><th>Tipo</th><th>Presupuesto</th></tr></thead><tbody>'+
-        d.campanas.map(function(c,i){
-          return '<tr><td>'+(i+1)+'</td><td class="td-l" style="font-weight:600">'+(c.name||c.ad_id||'—')+'</td><td class="td-l">'+pill(c.status||'activa','g')+'</td><td class="td-l">'+(c.type||'—')+'</td><td>'+(c.budget?fmtP(c.budget):'—')+'</td></tr>';
-        }).join('')+
-        '</tbody></table></div>':
-        '<div class="empty">Sin campañas activas o datos no disponibles via API.</div>');
+    (d.seguidores?panel('Mi Página','',
+      '<div style="padding:12px 14px;font-size:11px;color:var(--txt2)">Seguidores: <strong style="color:var(--txt)">'+fmt(d.seguidores)+'</strong>'+(d.nickname?' · @'+d.nickname:'')+'</div>'):'');
+  if(rows.length) mkChart('ch-ads-dia','bar',lbl,[
+    {label:'Inversión',data:rows.map(function(r){return Math.round(parseFloat(r.inversion)||0);}),backgroundColor:'rgba(239,68,68,.75)',borderRadius:3},
+    {label:'Ingresos',data:rows.map(function(r){return Math.round(parseFloat(r.ingresos)||0);}),backgroundColor:'rgba(16,185,129,.75)',borderRadius:3}
+  ],{plugins:{legend:{display:true,position:'top',labels:{color:'#4b5563',font:{size:9},boxWidth:10}}}});
 }
 function rCampanas() {
-  rMarketing();
+  if(!marketingData){document.getElementById('page').innerHTML='<div class="loading-page"><div class="spinner"></div></div>';return;}
+  var d=marketingData, bq=d.bq||{}, cs=bq.camp||[], t=_adsTot(cs);
+  document.getElementById('page').innerHTML=
+    _adsAviso(d)+
+    panel('Campañas','Ordenadas por inversión · '+(bq.desde||'')+' → '+(bq.hasta||''),
+      cs.length?
+      '<div class="tw"><table class="tbl"><thead><tr><th>#</th><th class="th-l">Campaña</th><th class="th-l">Estado</th><th>Inversión</th><th>Ingresos</th><th>ROAS</th><th>ACOS</th><th>Clics</th><th>CTR</th><th>CPC</th><th>Ventas</th></tr></thead><tbody>'+
+      cs.map(function(c,i){
+        var inv=parseFloat(c.inversion)||0, ing=parseFloat(c.ingresos)||0,
+            cl=parseFloat(c.clics)||0, im=parseFloat(c.impresiones)||0;
+        var roas=inv>0?ing/inv:0, acos=ing>0?inv/ing*100:0, ctr=im>0?cl/im*100:0, cpc=cl>0?inv/cl:0;
+        var est=String(c.estado||'').toLowerCase();
+        return '<tr><td>'+(i+1)+'</td><td class="td-l" style="font-weight:600">'+(c.campania||'—')+'</td>'+
+          '<td class="td-l">'+pill(c.estado||'—',(est==='active'||est==='activa')?'g':(est==='paused'||est==='pausada')?'y':'n')+'</td>'+
+          '<td>'+fmtP(inv)+'</td><td class="g-txt">'+fmtP(ing)+'</td>'+
+          '<td><strong>'+(roas?roas.toFixed(2)+'x':'—')+'</strong></td>'+
+          '<td>'+(acos?acos.toFixed(1)+'%':'—')+'</td>'+
+          '<td>'+fmt(cl)+'</td><td>'+ctr.toFixed(2)+'%</td><td>'+fmtP(cpc)+'</td><td>'+fmt(parseFloat(c.ventas)||0)+'</td></tr>';
+      }).join('')+
+      '</tbody><tfoot><tr style="font-weight:700;background:var(--bg2,#f6f7f9)">'+
+      '<td colspan="3" class="td-l">TOTAL · '+cs.length+' campañas</td>'+
+      '<td>'+fmtP(t.inversion)+'</td><td class="g-txt">'+fmtP(t.ingresos)+'</td>'+
+      '<td>'+(t.roas?t.roas.toFixed(2)+'x':'—')+'</td><td>'+(t.acos?t.acos.toFixed(1)+'%':'—')+'</td>'+
+      '<td>'+fmt(t.clics)+'</td><td>'+t.ctr.toFixed(2)+'%</td><td>'+(t.cpc?fmtP(t.cpc):'—')+'</td><td>'+fmt(t.ventas)+'</td>'+
+      '</tr></tfoot></table></div>':
+      '<div class="empty">Sin campañas con datos en el período elegido</div>')+
+    '<div style="font-size:10px;color:var(--txt3);margin-top:8px">Fuente: <code>ganga_home.v_kpi_ads</code> en BigQuery. Panel de ML: <a href="https://ads.mercadolibre.com.ar/hub/summary" target="_blank" style="color:var(--b)">ads.mercadolibre.com.ar/hub/summary</a></div>';
 }
 
 // ANÁLISIS DE MERCADO (cambio 4)
