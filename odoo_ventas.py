@@ -23,7 +23,7 @@ Variables de entorno (las mismas que ya usa el pipeline de ML)
   GCP_PROJECT_ID  default mercado-libre-ganga
   BQ_DATASET      default ganga_home
   BQ_LOCATION     default southamerica-east1
-  ODOO_DIAS       ventana inicial en días si la tabla está vacía (default 540)
+  ODOO_DIAS       ventana inicial en días si la tabla está vacía (default 180)
   ODOO_ESTADOS    estados a traer, separados por coma (default sale,done)
 """
 
@@ -38,12 +38,12 @@ from google.cloud.bigquery import SchemaField as F
 URL = os.environ.get("ODOO_URL", "").rstrip("/")
 DB = os.environ.get("ODOO_DB", "")
 USUARIO = os.environ.get("ODOO_USUARIO", "")
-API_KEY = os.environ.get("ODOO_API_KEY", "")
+API_KEY = "".join(c for c in os.environ.get("ODOO_API_KEY", "") if c.isprintable()).strip()
 
 PROYECTO = os.environ.get("GCP_PROJECT_ID", "mercado-libre-ganga")
 DATASET = os.environ.get("BQ_DATASET", "ganga_home")
 LOCATION = os.environ.get("BQ_LOCATION", "southamerica-east1")
-DIAS_INICIAL = int(os.environ.get("ODOO_DIAS", "540"))
+DIAS_INICIAL = int(os.environ.get("ODOO_DIAS", "180"))
 ESTADOS = [e.strip() for e in os.environ.get("ODOO_ESTADOS", "sale,done").split(",") if e.strip()]
 SOLO_DESCUBRIR = os.environ.get("ODOO_SOLO_DESCUBRIR", "") not in ("", "0", "false", "no")
 
@@ -128,16 +128,17 @@ def ts_de(v):
     return s.replace("T", " ") if s else None
 
 
-def canal_de(equipo, origen, referencia):
-    """Deduce el canal a partir del equipo de ventas y el origen del pedido."""
-    j = " ".join([x or "" for x in (equipo, origen, referencia)]).lower()
-    if "nube" in j or "tiendanube" in j or "tn" == j.strip():
+def canal_de(pedido):
+    """El conector de Tienda Nube marca sus pedidos con is_tn_order."""
+    if pedido.get("is_tn_order"):
         return "Tienda Nube"
-    if "meli" in j or "mercado" in j or "ml" in j.split():
+    equipo = m2o_nombre(pedido.get("team_id"))
+    j = " ".join([x or "" for x in (equipo, txt(pedido.get("origin")))]).lower()
+    if "meli" in j or "mercado" in j:
         return "Mercado Libre"
     if "mostrador" in j or "local" in j or "pos" in j:
         return "Mostrador"
-    return txt(equipo) or "Sin canal"
+    return equipo or "Sin canal"
 
 
 # ─────────────────────── esquemas ──────────────────────
@@ -145,6 +146,10 @@ ESQ_VENTAS = [
     F("fecha", "DATE"), F("pedido_id", "STRING"), F("numero", "STRING"),
     F("estado", "STRING"), F("canal", "STRING"), F("equipo", "STRING"),
     F("origen", "STRING"), F("referencia_cliente", "STRING"),
+    F("es_tn", "BOOL"), F("tn_numero", "STRING"), F("tn_order_id", "STRING"),
+    F("tn_estado", "STRING"), F("tienda", "STRING"),
+    F("tn_costo_envio", "NUMERIC"), F("tn_descuento", "NUMERIC"),
+    F("tn_estado_envio", "STRING"),
     F("cliente_id", "STRING"), F("cliente", "STRING"),
     F("subtotal", "NUMERIC"), F("impuestos", "NUMERIC"), F("total", "NUMERIC"),
     F("moneda", "STRING"), F("estado_factura", "STRING"),
@@ -226,31 +231,34 @@ def descubrir(od):
     total = od.contar("sale.order", dom)
     log("sale.order en estados %s: %d pedidos" % (",".join(ESTADOS), total))
 
-    equipos = {}
-    origenes = {}
+    log("   de Tienda Nube: %d" % od.contar("sale.order", dom + [("is_tn_order", "=", True)]))
+    log("   de otros canales: %d" % od.contar("sale.order", dom + [("is_tn_order", "=", False)]))
+
+    canales, tiendas = {}, {}
     muestra = None
     for p in od.todos("sale.order", dom,
-                      ["name", "date_order", "state", "team_id", "origin",
-                       "client_order_ref", "amount_total", "partner_id"],
+                      ["name", "date_order", "is_tn_order", "tn_number", "tn_order_id",
+                       "tn_order_status", "tn_store_id", "team_id", "amount_total"],
                       orden="date_order desc"):
-        e = m2o_nombre(p.get("team_id")) or "(sin equipo)"
-        equipos[e] = equipos.get(e, 0) + 1
-        o = (txt(p.get("origin")) or "(sin origen)")[:24]
-        origenes[o] = origenes.get(o, 0) + 1
+        c = canal_de(p)
+        canales[c] = canales.get(c, 0) + 1
+        t = m2o_nombre(p.get("tn_store_id")) or "(sin tienda)"
+        tiendas[t] = tiendas.get(t, 0) + 1
         if muestra is None:
             muestra = p
-        if sum(equipos.values()) >= 3000:
+        if sum(canales.values()) >= 3000:
             break
 
-    log("— equipos de venta —")
-    for k, v in sorted(equipos.items(), key=lambda x: -x[1]):
-        log("   %-34s %6d  → canal: %s" % (k, v, canal_de(k, None, None)))
-    log("— origenes mas frecuentes —")
-    for k, v in sorted(origenes.items(), key=lambda x: -x[1])[:12]:
+    log("— canales (muestra de los mas recientes) —")
+    for k, v in sorted(canales.items(), key=lambda x: -x[1]):
+        log("   %-34s %6d" % (k, v))
+    log("— tiendas —")
+    for k, v in sorted(tiendas.items(), key=lambda x: -x[1])[:10]:
         log("   %-34s %6d" % (k, v))
     if muestra:
         log("— ejemplo de pedido —")
-        for k in ("name", "date_order", "state", "team_id", "origin", "client_order_ref", "amount_total"):
+        for k in ("name", "date_order", "is_tn_order", "tn_number", "tn_order_id",
+                  "tn_order_status", "tn_store_id", "amount_total"):
             log("   %-20s %s" % (k, muestra.get(k)))
 
 
@@ -282,16 +290,19 @@ def traer_ventas(cli, od):
     pedidos, canal_de_pedido = [], {}
     campos = ["name", "date_order", "state", "team_id", "origin", "client_order_ref",
               "partner_id", "amount_untaxed", "amount_tax", "amount_total",
-              "currency_id", "invoice_status", "write_date"]
+              "currency_id", "invoice_status", "write_date",
+              "is_tn_order", "tn_number", "tn_order_id", "tn_order_status",
+              "tn_store_id", "tn_shipping_cost", "tn_total_discount",
+              "tn_shipping_status", "tn_date_order"]
     for p in od.todos("sale.order", dom, campos):
         pid = str(p["id"])
         equipo = m2o_nombre(p.get("team_id"))
         origen = txt(p.get("origin"))
         ref = txt(p.get("client_order_ref"))
-        canal = canal_de(equipo, origen, ref)
+        canal = canal_de(p)
         canal_de_pedido[pid] = canal
         pedidos.append({
-            "fecha": fecha_de(p.get("date_order")),
+            "fecha": fecha_de(p.get("tn_date_order") or p.get("date_order")),
             "pedido_id": pid,
             "numero": txt(p.get("name")),
             "estado": txt(p.get("state")),
@@ -299,6 +310,14 @@ def traer_ventas(cli, od):
             "equipo": equipo,
             "origen": origen,
             "referencia_cliente": ref,
+            "es_tn": bool(p.get("is_tn_order")),
+            "tn_numero": txt(p.get("tn_number")),
+            "tn_order_id": txt(p.get("tn_order_id")),
+            "tn_estado": txt(p.get("tn_order_status")),
+            "tienda": m2o_nombre(p.get("tn_store_id")),
+            "tn_costo_envio": num(p.get("tn_shipping_cost")),
+            "tn_descuento": num(p.get("tn_total_discount")),
+            "tn_estado_envio": txt(p.get("tn_shipping_status")),
             "cliente_id": m2o_id(p.get("partner_id")),
             "cliente": m2o_nombre(p.get("partner_id")),
             "subtotal": num(p.get("amount_untaxed")),
