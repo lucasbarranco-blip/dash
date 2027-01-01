@@ -2493,12 +2493,12 @@ async function loadFullBQ(){
   var tn = {}, tnError = null;
   try {
     var rt = await bqRun(
-      "SELECT UPPER(TRIM(sku)) k, SUM(cantidad) uds, COUNT(DISTINCT pedido_id) pedidos"+
-      " FROM `"+DS+".odoo_venta_lineas`"+
-      " WHERE fecha >= DATE_SUB(CURRENT_DATE(), INTERVAL 30 DAY)"+
-      " AND canal = 'Tienda Nube' AND sku IS NOT NULL AND TRIM(sku) <> ''"+
+      "SELECT UPPER(TRIM(sku)) k, SUM(unidades) uds, SUM(lineas) pedidos, SUM(importe) imp"+
+      " FROM `"+DS+".tn_ventas_sku`"+
+      " WHERE sku IS NOT NULL AND TRIM(sku) <> ''"+
       " GROUP BY 1", null);
-    rt.forEach(function(r){ tn[r.k] = { uds: parseFloat(r.uds)||0, pedidos: parseInt(r.pedidos)||0 }; });
+    rt.forEach(function(r){ tn[r.k] = { uds: parseFloat(r.uds)||0, pedidos: parseInt(r.pedidos)||0,
+                                        imp: parseFloat(r.imp)||0 }; });
   } catch(e){ tnError = (e && e.message) || String(e); }
 
   return { rows: rows, ult: rows.length?rows[0].ult:'', pri: rows.length?rows[0].pri:'',
